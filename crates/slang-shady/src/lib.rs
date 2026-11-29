@@ -2,6 +2,7 @@
 //! Built from slangc's reflection json, and optionally from the SPIR-V too, which fills in what the
 //! json leaves out.
 
+pub mod compile;
 mod error;
 mod json;
 mod shader;
