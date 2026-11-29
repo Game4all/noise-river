@@ -1,15 +1,9 @@
-//! The encoder thread. It takes raw frames read back from the GPU and turns them into an `.mp4`:
-//! half floats to rgba8, then YUV, then the crossfade, then H.264, then the container.
-//!
-//! The main thread only hands frames over. A bounded queue gives it backpressure: if encoding
-//! can't keep up, the render waits instead of piling up frames in RAM.
-
+//! The video's [`FrameSink`]. On the export's worker thread it turns frames into an `.mp4`:
+//! rgba8 frames --> YUV, then encodes them using H264, then writes them into an mp4 file.
 use std::{
     fs::{self, File},
     io::BufWriter,
     path::PathBuf,
-    sync::mpsc::{self, Receiver, Sender, SyncSender},
-    thread::{self, JoinHandle},
 };
 
 use mp4::{
@@ -28,35 +22,9 @@ use super::{
     settings::{VideoExportSettings, even_size},
     yuv::Yuv420,
 };
-use crate::flow::export::f16_texels_to_rgba8;
+use crate::flow::export::worker::{self, FrameSink, SinkProgress, WorkerHandle};
 
-/// Frames that wait for the encoder, on top of the one it works on.
-pub const ENCODER_QUEUE: usize = 4;
-
-/// A frame as the GPU had it: the trail texels, half floats, with the rows unpadded.
-pub struct RawFrame {
-    /// Counts from 0 in the order the simulation made them.
-    pub index: u32,
-    pub texels: Vec<u8>,
-}
-
-#[derive(Debug, Clone, Copy, Default)]
-pub struct EncoderProgress {
-    /// Frames that were taken in, heads of the crossfade included.
-    pub consumed: u32,
-    /// Frames that are in the video.
-    pub written: u32,
-    /// Size of the video so far, in bytes.
-    pub bytes: u64,
-}
-
-pub enum EncoderEvent {
-    Progress(EncoderProgress),
-    /// The last thing the thread says. `Err` holds what went wrong.
-    Done(Result<PathBuf, String>),
-}
-
-/// What the encoder thread needs to know.
+/// What the encoder needs to know.
 pub struct EncodeJob {
     pub path: PathBuf,
     /// Size of the frames that arrive.
@@ -64,97 +32,25 @@ pub struct EncodeJob {
     pub settings: VideoExportSettings,
 }
 
-/// The main thread's end of the encoder thread.
-pub struct EncoderHandle {
-    /// Dropped to say that there are no more frames. Dropped before the last one, it cancels.
-    pub frames: Option<SyncSender<RawFrame>>,
-    pub events: Receiver<EncoderEvent>,
-    /// Buffers that the thread is done with, to be filled again.
-    pub recycled: Receiver<Vec<u8>>,
-    _thread: JoinHandle<()>,
-}
-
-pub fn spawn(job: EncodeJob) -> EncoderHandle {
-    let (frames_send, frames_receive) = mpsc::sync_channel(ENCODER_QUEUE);
-    let (events_send, events_receive) = mpsc::channel();
-    let (recycled_send, recycled_receive) = mpsc::channel();
-
-    let thread = thread::Builder::new()
-        .name("flow video encoder".to_owned())
-        .spawn(move || {
-            let result = run(&job, &frames_receive, &events_send, &recycled_send);
-            // the receiver is gone when the render was cancelled
-            let _ = events_send.send(EncoderEvent::Done(result));
-        })
-        .expect("the OS has no threads left");
-
-    EncoderHandle {
-        frames: Some(frames_send),
-        events: events_receive,
-        recycled: recycled_receive,
-        _thread: thread,
-    }
-}
-
-fn run(
-    job: &EncodeJob,
-    frames: &Receiver<RawFrame>,
-    events: &Sender<EncoderEvent>,
-    recycled: &Sender<Vec<u8>>,
-) -> Result<PathBuf, String> {
-    let settings = &job.settings;
-    let (loop_frames, crossfade_frames) = (settings.loop_frames(), settings.crossfade_frames());
-    let input_frames = settings.input_frames();
-
-    let mut sink = Sink::new(job)?;
-    // the first `crossfade_frames` of the loop, waiting to be blended into its end
-    let mut head: Vec<Yuv420> = Vec::with_capacity(crossfade_frames as usize);
-    let mut rgba = Vec::new();
-    let mut progress = EncoderProgress::default();
-
-    for raw in frames {
-        f16_texels_to_rgba8(&raw.texels, &mut rgba);
-        let index = raw.index;
-        let _ = recycled.send(raw.texels);
-        let mut frame = Yuv420::from_rgba(&rgba, job.size);
-
-        match input_role(index, loop_frames, crossfade_frames) {
-            InputRole::Head(_) => head.push(frame),
-            InputRole::Direct => {
-                sink.write(&frame)?;
-            }
-            InputRole::Blend { head: at, weight } => {
-                let start = head
-                    .get(at)
-                    .ok_or("the crossfade needs a frame that never came")?;
-                frame.blend_toward(start, weight);
-                sink.write(&frame)?;
-            }
-        }
-
-        progress.consumed += 1;
-        progress.written = sink.written;
-        progress.bytes = sink.bytes;
-        let _ = events.send(EncoderEvent::Progress(progress));
-    }
-
-    if progress.consumed < input_frames {
-        // the render was cancelled
-        drop(sink.mux.take());
-        let _ = fs::remove_file(&job.path);
-        return Err("cancelled".to_owned());
-    }
-
-    sink.finish()?;
-    Ok(job.path.clone())
+/// Starts the worker thread that encodes the video.
+pub fn spawn(job: EncodeJob) -> WorkerHandle {
+    let frames = job.settings.input_frames();
+    worker::spawn("flow video encoder", frames, move || H264Sink::new(job))
 }
 
 /// H.264 encoder and file, in one. The file is made once the first frame has been encoded, since
 /// the container wants the stream's parameter sets up front.
-struct Sink {
+struct H264Sink {
     path: PathBuf,
+    /// Size of the frames that arrive.
+    input_size: [u32; 2],
+    /// Size of the video.
     size: [u32; 2],
     fps: u32,
+    loop_frames: u32,
+    crossfade_frames: u32,
+    /// The first `crossfade_frames` of the loop, waiting to be blended into its end.
+    head: Vec<Yuv420>,
     encoder: Encoder,
     mux: Option<Mux>,
     written: u32,
@@ -170,8 +66,8 @@ struct Mux {
 const TICKS_PER_FRAME: u32 = 1000;
 const TRACK_ID: u32 = 1;
 
-impl Sink {
-    fn new(job: &EncodeJob) -> Result<Self, String> {
+impl H264Sink {
+    fn new(job: EncodeJob) -> Result<Self, String> {
         let size = even_size(job.size);
         let settings = &job.settings;
         let fps = settings.fps.hz();
@@ -192,8 +88,13 @@ impl Sink {
         let encoder = Encoder::with_api_config(OpenH264API::from_source(), config)
             .map_err(|err| format!("starting the H.264 encoder: {err}"))?;
 
+        let crossfade_frames = settings.crossfade_frames();
         Ok(Self {
-            path: job.path.clone(),
+            loop_frames: settings.loop_frames(),
+            crossfade_frames,
+            head: Vec::with_capacity(crossfade_frames as usize),
+            input_size: job.size,
+            path: job.path,
             size,
             fps,
             encoder,
@@ -258,12 +159,51 @@ impl Sink {
         self.written += 1;
         Ok(())
     }
+}
 
-    fn finish(&mut self) -> Result<(), String> {
+impl FrameSink for H264Sink {
+    fn consume(&mut self, index: u32, rgba: &[u8]) -> Result<(), String> {
+        let mut frame = Yuv420::from_rgba(rgba, self.input_size);
+
+        match input_role(index, self.loop_frames, self.crossfade_frames) {
+            InputRole::Head(_) => {
+                self.head.push(frame);
+                return Ok(());
+            }
+            InputRole::Direct => {}
+            InputRole::Blend { head: at, weight } => {
+                let start = self
+                    .head
+                    .get(at)
+                    .ok_or("the crossfade needs a frame that never came")?;
+                frame.blend_toward(start, weight);
+            }
+        }
+        self.write(&frame)
+    }
+
+    fn progress(&self) -> SinkProgress {
+        SinkProgress {
+            written: self.written,
+            bytes: self.bytes,
+        }
+    }
+
+    fn finish(mut self) -> Result<PathBuf, String> {
         let mut mux = self.mux.take().ok_or("there was no frame to write")?;
         mux.writer
             .write_end()
-            .map_err(|err| format!("finishing {}: {err}", self.path.display()))
+            .map_err(|err| format!("finishing {}: {err}", self.path.display()))?;
+        Ok(self.path)
+    }
+
+    fn abort(mut self) {
+        // only a file that was made here is removed: before the first write, whatever is at the
+        // path is not ours
+        if let Some(mux) = self.mux.take() {
+            drop(mux);
+            let _ = fs::remove_file(&self.path);
+        }
     }
 }
 
@@ -356,7 +296,10 @@ mod tests {
     use openh264::{decoder::Decoder, formats::YUVSource};
 
     use super::*;
-    use crate::flow::export::video::{VideoFps, VideoQuality, crossfade::blend_weight};
+    use crate::flow::export::{
+        video::{VideoFps, VideoQuality, crossfade::blend_weight},
+        worker::{RawFrame, WorkerEvent},
+    };
 
     #[test]
     fn nal_units_are_split_at_their_start_codes() {
@@ -413,11 +356,11 @@ mod tests {
     }
 
     /// Waits for the encoder thread to say it is done.
-    fn finish(handle: &EncoderHandle) -> Result<PathBuf, String> {
+    fn finish(handle: &WorkerHandle) -> Result<PathBuf, String> {
         loop {
             match handle.events.recv_timeout(Duration::from_secs(60)) {
-                Ok(EncoderEvent::Done(result)) => return result,
-                Ok(EncoderEvent::Progress(_)) => {}
+                Ok(WorkerEvent::Done(result)) => return result,
+                Ok(WorkerEvent::Progress(_)) => {}
                 Err(err) => panic!("the encoder never finished: {err}"),
             }
         }

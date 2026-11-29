@@ -2,10 +2,10 @@
 //! fixed time step, so the video is smooth whatever the real frame rate is, and its length is
 //! exact.
 //!
-//! Every frame the front trail texture is copied into a [`ReadbackRing`] slot. Frames that came
-//! through go to the encoder thread over a bounded queue, which turns them into the file (see
-//! [`encode`]). The double render target is what lets this overlap: while a frame's copy is in
-//! flight, the next one is already drawing into the other texture.
+//! Every frame goes into the render's [`CaptureJob`], which reads it back and passes it to the
+//! encoder on the worker thread (see [`encode`]). The double render target is what lets this
+//! overlap: while a frame's copy is in flight, the next one is already drawing into the other
+//! texture.
 //!
 //! The render goes through these phases:
 //!
@@ -16,7 +16,6 @@
 
 mod crossfade;
 mod encode;
-mod readback;
 mod settings;
 mod size_estimator;
 mod ui;
@@ -30,11 +29,13 @@ use std::{
 use egui_material_icons::icons::ICON_MOVIE;
 
 use super::{
-    ExportFrame, ExportStatus, ExportUiContext, Exporter, ExporterWindow, timestamped_path,
+    ExportFrame, ExportStatus, ExportUiContext, Exporter, ExporterWindow,
+    capture::CaptureJob,
+    readback::{READBACK_SLOTS, Wait},
+    timestamped_path,
 };
 use crate::flow::ui::icon_label;
-use encode::{EncodeJob, EncoderEvent, EncoderHandle, EncoderProgress, RawFrame};
-use readback::{ReadbackRing, Wait};
+use encode::EncodeJob;
 #[cfg(test)]
 pub use settings::VideoQuality;
 pub use settings::{
@@ -68,7 +69,7 @@ pub struct VideoStats {
     /// Frames that are in the file. The first ones the encoder takes in are held for the
     /// crossfade instead, so this trails `encoded_frames` at first.
     pub written_frames: u32,
-    /// Readback slots in use, out of [`readback::READBACK_SLOTS`].
+    /// Readback slots in use, out of [`READBACK_SLOTS`].
     pub slots_in_flight: usize,
     pub slots: usize,
     /// Frames that were read back and wait for the encoder.
@@ -86,15 +87,7 @@ pub struct VideoStats {
 /// A render in progress.
 struct Job {
     settings: VideoExportSettings,
-    /// Size of the trail texture.
-    size: [u32; 2],
-    ring: ReadbackRing,
-    encoder: EncoderHandle,
-    /// Frames copied into the ring so far.
-    rendered: u32,
-    /// Frames passed on to the encoder thread so far.
-    sent: u32,
-    progress: EncoderProgress,
+    capture: CaptureJob,
     started: Instant,
     /// Smoothed frames the encoder takes in per second, and when and where it was last measured.
     encode_fps: f32,
@@ -120,12 +113,7 @@ impl Job {
         let now = Instant::now();
         Ok(Self {
             settings,
-            size: frame.size,
-            ring: ReadbackRing::new(frame.device, frame.size),
-            encoder,
-            rendered: 0,
-            sent: 0,
-            progress: EncoderProgress::default(),
+            capture: CaptureJob::start(frame, settings.input_frames(), READBACK_SLOTS, encoder),
             started: now,
             encode_fps: 0.0,
             rate_at: now,
@@ -137,57 +125,11 @@ impl Job {
         self.settings.input_frames()
     }
 
-    /// Copies this frame off the GPU, and passes on the ones that came through.
-    fn capture(&mut self, frame: &ExportFrame) -> Result<(), String> {
-        if self.ring.is_full() {
-            // the render waits for the oldest copy: this is what holds it back when the CPU can't keep up
-            self.take_ready(frame.device, Wait::ForOldest)?;
-        }
-        self.ring
-            .push(frame.device, frame.queue, frame.texture, self.rendered);
-        self.rendered += 1;
-        self.take_ready(frame.device, Wait::Never)
-    }
-
-    /// Waits for every frame still on its way, and passes them on.
-    fn drain(&mut self, device: &wgpu::Device) -> Result<(), String> {
-        self.take_ready(device, Wait::ForAll)
-    }
-
-    fn take_ready(&mut self, device: &wgpu::Device, wait: Wait) -> Result<(), String> {
-        let layout = self.ring.layout();
-        let Some(frames) = self.encoder.frames.clone() else {
-            return Ok(());
-        };
-        let recycled = &self.encoder.recycled;
-        let sent = &mut self.sent;
-
-        self.ring.take_ready(device, wait, |index, mapped| {
-            let mut texels = recycled.try_recv().unwrap_or_default();
-            layout.unpad_rows(mapped, &mut texels);
-            // blocks while the encoder has a full queue
-            frames
-                .send(RawFrame { index, texels })
-                .map_err(|_| "the encoder stopped".to_owned())?;
-            *sent += 1;
-            Ok(())
-        })
-    }
-
-    /// What the encoder said when it stopped, if it did.
-    fn last_words(&self) -> Option<String> {
-        self.encoder
-            .events
-            .try_iter()
-            .find_map(|event| match event {
-                EncoderEvent::Done(Err(reason)) => Some(reason),
-                _ => None,
-            })
-    }
-
     fn stats(&self, phase: VideoPhase) -> VideoStats {
         let total_frames = self.input_frames();
-        let consumed = self.progress.consumed;
+        let progress = self.capture.progress();
+        let consumed = progress.consumed;
+        let size = self.capture.size();
         let elapsed = self.started.elapsed();
         let remaining = total_frames.saturating_sub(consumed);
         let eta = (consumed > 0 && elapsed.as_secs_f32() > 0.0).then(|| {
@@ -196,25 +138,25 @@ impl Job {
         });
         VideoStats {
             phase,
-            size: even_size(self.size),
+            size: even_size(size),
             loop_frames: self.settings.loop_frames(),
             total_frames,
-            rendered_frames: self.rendered,
+            rendered_frames: self.capture.captured(),
             encoded_frames: consumed,
-            written_frames: self.progress.written,
-            slots_in_flight: self.ring.in_flight(),
-            slots: readback::READBACK_SLOTS,
-            queue_depth: self.sent.saturating_sub(consumed),
+            written_frames: progress.written,
+            slots_in_flight: self.capture.in_flight(),
+            slots: READBACK_SLOTS,
+            queue_depth: self.capture.sent().saturating_sub(consumed),
             encode_fps: self.encode_fps,
             elapsed,
             eta,
-            bytes_written: self.progress.bytes,
-            head_buffer_bytes: size_estimator::head_buffer_bytes(&self.settings, self.size),
+            bytes_written: progress.bytes,
+            head_buffer_bytes: size_estimator::head_buffer_bytes(&self.settings, size),
         }
     }
 
     fn progress_fraction(&self) -> f32 {
-        self.progress.consumed as f32 / self.input_frames() as f32
+        self.capture.progress().consumed as f32 / self.input_frames() as f32
     }
 
     /// Updates the smoothed encode rate from what the encoder got through since last time.
@@ -224,7 +166,8 @@ impl Job {
             return;
         }
 
-        let done = self.progress.consumed - self.rate_consumed;
+        let consumed = self.capture.progress().consumed;
+        let done = consumed - self.rate_consumed;
         let rate = done as f32 / since;
 
         self.encode_fps = if self.encode_fps == 0.0 {
@@ -234,7 +177,7 @@ impl Job {
         };
 
         self.rate_at = Instant::now();
-        self.rate_consumed = self.progress.consumed;
+        self.rate_consumed = consumed;
     }
 }
 
@@ -302,7 +245,9 @@ impl VideoExporter {
     /// Fails with what the encoder said as it stopped, if it said anything.
     fn fail_with(&mut self, reason: String) {
         let reason = match &self.phase {
-            Phase::Recording(job) | Phase::Finishing(job) => job.last_words().unwrap_or(reason),
+            Phase::Recording(job) | Phase::Finishing(job) => {
+                job.capture.last_words().unwrap_or(reason)
+            }
             _ => reason,
         };
         self.fail(reason);
@@ -385,15 +330,10 @@ impl Exporter for VideoExporter {
         let Phase::Recording(job) = &mut self.phase else {
             return;
         };
-        if frame.size != job.size {
-            return self.fail("the image size changed during the render");
-        }
-
-        let mut outcome = job.capture(frame);
-        if outcome.is_ok() && job.rendered == job.input_frames() {
-            // that was the last frame: collect the stragglers, and tell the encoder it is done
-            outcome = job.drain(frame.device);
-            job.encoder.frames = None;
+        let mut outcome = job.capture.capture(frame);
+        if outcome.is_ok() && job.capture.captured() == job.input_frames() {
+            // that was the last frame: collect the stragglers, which ends the encoder's input
+            outcome = job.capture.pump(Wait::ForAll);
             if outcome.is_ok() {
                 let Phase::Recording(job) = std::mem::replace(&mut self.phase, Phase::Idle) else {
                     unreachable!("matched above");
@@ -411,18 +351,7 @@ impl Exporter for VideoExporter {
             return;
         };
 
-        let mut done = None;
-        loop {
-            match job.encoder.events.try_recv() {
-                Ok(EncoderEvent::Progress(progress)) => job.progress = progress,
-                Ok(EncoderEvent::Done(result)) => done = Some(result),
-                Err(std::sync::mpsc::TryRecvError::Empty) => break,
-                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                    done.get_or_insert(Err("the encoder thread died".to_owned()));
-                    break;
-                }
-            }
-        }
+        let done = job.capture.poll_events();
         job.measure_rate();
 
         let Some(result) = done else {

@@ -1,25 +1,31 @@
-//! Gets finished images out of the simulation. Two exporters share this module:
+//! This centralizes the code for readbacks and worker threads that the following exporters use:
 //!
 //! - [`ImageExporter`] saves the trail image as a PNG.
 //! - [`VideoExporter`] records a looping video, with a crossfade that hides the seam.
 //!
 //! Both read the front trail texture, which holds gamma encoded half floats, right after the
-//! double render target swapped. The [`Exporter`] trait is what the simulation and the UI see.
-//! This module also holds the readback helpers that both use.
+//! double render target swapped.
+//!
+//! The [`Exporter`] trait is what the simulation and the UI see. Both exporters can declare to the worker thread a
+//! sink in which to write the frames, and the worker thread will read the trail texture and write it to the sink.
 
+mod capture;
 mod image;
+mod readback;
 mod video;
+mod worker;
 
 use std::{
     error::Error,
     path::{Path, PathBuf},
-    sync::mpsc,
     time::{SystemTime, UNIX_EPOCH},
 };
 
 pub(super) use image::ImageExporter;
 #[cfg(test)]
-pub(super) use image::{capture, write_png};
+pub(super) use image::write_png;
+#[cfg(test)]
+pub(super) use readback::{capture, read_texels};
 pub(super) use video::VideoExporter;
 #[cfg(test)]
 pub(super) use video::{VideoExportSettings, VideoFps, VideoQuality};
@@ -227,53 +233,4 @@ impl RowLayout {
             out.extend_from_slice(&row[..self.row_bytes as usize]);
         }
     }
-}
-
-/// Reads back a texture as tightly packed rows, blocking until the GPU is done.
-/// The texture needs the `COPY_SRC` usage flag else kaboom.
-pub(super) fn read_texels(
-    device: &wgpu::Device,
-    queue: &wgpu::Queue,
-    texture: &wgpu::Texture,
-    size: [u32; 2],
-    bytes_per_texel: u32,
-) -> Result<Vec<u8>, String> {
-    let layout = RowLayout::new(size, bytes_per_texel);
-    let buffer = device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("flow export readback"),
-        size: layout.buffer_bytes(),
-        usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-        mapped_at_creation: false,
-    });
-
-    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-        label: Some("flow readback encoder"),
-    });
-    layout.copy_texture_to_buffer(&mut encoder, texture, &buffer);
-    queue.submit([encoder.finish()]);
-
-    let (send, receive) = mpsc::channel();
-    buffer.map_async(wgpu::MapMode::Read, .., move |result| {
-        let _ = send.send(result);
-    });
-
-    device
-        .poll(wgpu::PollType::wait_indefinitely())
-        .map_err(|err| format!("waiting for the GPU: {err}"))?;
-
-    receive
-        .recv()
-        .map_err(|_| "the GPU never answered".to_owned())?
-        .map_err(|err| format!("mapping the readback buffer: {err}"))?;
-
-    let mut pixels = Vec::new();
-    {
-        let mapped = buffer
-            .get_mapped_range(..)
-            .map_err(|err| format!("reading the readback buffer: {err}"))?;
-        layout.unpad_rows(&mapped, &mut pixels);
-    }
-    buffer.unmap();
-
-    Ok(pixels)
 }

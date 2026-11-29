@@ -6,10 +6,13 @@
 
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 
-use crate::flow::export::{RowLayout, TRAIL_TEXEL_BYTES};
+use super::RowLayout;
+
+#[cfg(test)]
+use super::{TRAIL_TEXEL_BYTES, f16_texels_to_rgba8};
 
 /// Frames that can be on their way at once.
-pub const READBACK_SLOTS: usize = 4;
+pub const READBACK_SLOTS: usize = 3;
 
 type MapResult = Result<(), wgpu::BufferAsyncError>;
 
@@ -47,18 +50,14 @@ pub struct ReadbackRing {
 }
 
 impl ReadbackRing {
-    /// A ring for textures of `size`, in the trail texture's format.
-    pub fn new(device: &wgpu::Device, size: [u32; 2]) -> Self {
-        Self::with_slots(device, size, READBACK_SLOTS)
-    }
-
-    pub fn with_slots(device: &wgpu::Device, size: [u32; 2], slots: usize) -> Self {
+    /// A ring of `slots` buffers for textures of `size`.
+    pub fn new(device: &wgpu::Device, size: [u32; 2], bytes_per_texel: u32, slots: usize) -> Self {
         assert!(slots > 0, "a ring needs a slot");
-        let layout = RowLayout::new(size, TRAIL_TEXEL_BYTES);
+        let layout = RowLayout::new(size, bytes_per_texel);
         let slots = (0..slots)
             .map(|index| Slot {
                 buffer: device.create_buffer(&wgpu::BufferDescriptor {
-                    label: Some(&format!("flow video readback {index}")),
+                    label: Some(&format!("flow export readback {index}")),
                     size: layout.buffer_bytes(),
                     usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
                     mapped_at_creation: false,
@@ -102,7 +101,7 @@ impl ReadbackRing {
         let slot = &mut self.slots[self.next];
 
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("flow video readback"),
+            label: Some("flow export readback"),
         });
         self.layout
             .copy_texture_to_buffer(&mut encoder, texture, &slot.buffer);
@@ -182,14 +181,54 @@ impl ReadbackRing {
     }
 }
 
+/// Reads back a texture as tightly packed rows, blocking until the GPU is done.
+/// The texture needs the `COPY_SRC` usage flag else kaboom.
+#[cfg(test)]
+pub(in crate::flow) fn read_texels(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    texture: &wgpu::Texture,
+    size: [u32; 2],
+    bytes_per_texel: u32,
+) -> Result<Vec<u8>, String> {
+    let mut ring = ReadbackRing::new(device, size, bytes_per_texel, 1);
+    let layout = ring.layout();
+    ring.push(device, queue, texture, 0);
+
+    let mut texels = Vec::new();
+    ring.take_ready(device, Wait::ForAll, |_, mapped| {
+        layout.unpad_rows(mapped, &mut texels);
+        Ok(())
+    })?;
+    Ok(texels)
+}
+
+/// Reads the trail texture (`Rgba16Float`, gamma encoded) back as tightly packed rgba8, the way
+/// an export sees it.
+#[cfg(test)]
+pub(in crate::flow) fn capture(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    texture: &wgpu::Texture,
+    size: [u32; 2],
+) -> Result<Vec<u8>, String> {
+    let texels = read_texels(device, queue, texture, size, TRAIL_TEXEL_BYTES)?;
+    let mut pixels = Vec::new();
+    f16_texels_to_rgba8(&texels, &mut pixels);
+    Ok(pixels)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::flow::export::{capture, f16_texels_to_rgba8};
     use crate::gfx::test_device;
 
     /// Not a multiple of 32 texels wide, so the rows need padding.
     const SIZE: [u32; 2] = [37, 5];
+
+    fn ring_of(device: &wgpu::Device, slots: usize) -> ReadbackRing {
+        ReadbackRing::new(device, SIZE, TRAIL_TEXEL_BYTES, slots)
+    }
 
     fn trail_texture(device: &wgpu::Device) -> wgpu::Texture {
         device.create_texture(&wgpu::TextureDescriptor {
@@ -239,7 +278,7 @@ mod tests {
             return;
         };
         let texture = trail_texture(&device);
-        let mut ring = ReadbackRing::new(&device, SIZE);
+        let mut ring = ring_of(&device, READBACK_SLOTS);
         let layout = ring.layout();
 
         // more frames than slots, each a different gray
@@ -274,35 +313,12 @@ mod tests {
     }
 
     #[test]
-    fn a_frame_reads_back_exactly_like_the_image_exporter_does() {
-        let Some((device, queue)) = test_device() else {
-            eprintln!("no Vulkan adapter, skipping");
-            return;
-        };
-        let texture = trail_texture(&device);
-        paint(&queue, &texture, 0.3);
-
-        let mut ring = ReadbackRing::new(&device, SIZE);
-        let layout = ring.layout();
-        ring.push(&device, &queue, &texture, 0);
-        let mut ours = None;
-        ring.take_ready(&device, Wait::ForAll, |_, mapped| {
-            ours = Some(rgba(layout, mapped));
-            Ok(())
-        })
-        .unwrap();
-
-        let theirs = capture(&device, &queue, &texture, SIZE).unwrap();
-        assert_eq!(ours.unwrap(), theirs);
-    }
-
-    #[test]
     fn nothing_is_taken_that_is_not_there_yet() {
         let Some((device, _queue)) = test_device() else {
             eprintln!("no Vulkan adapter, skipping");
             return;
         };
-        let mut ring = ReadbackRing::new(&device, SIZE);
+        let mut ring = ring_of(&device, READBACK_SLOTS);
         let mut taken = 0;
         ring.take_ready(&device, Wait::ForAll, |_, _| {
             taken += 1;
@@ -320,7 +336,7 @@ mod tests {
             return;
         };
         let texture = trail_texture(&device);
-        let mut ring = ReadbackRing::with_slots(&device, SIZE, 2);
+        let mut ring = ring_of(&device, 2);
         ring.push(&device, &queue, &texture, 0);
         ring.push(&device, &queue, &texture, 1);
         assert!(ring.is_full());
