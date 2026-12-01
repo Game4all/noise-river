@@ -14,6 +14,7 @@ use std::{
 };
 
 use slang_shady::{EntryPoint, ShaderReflection, Slot, types::ShaderStage};
+use wgpu::DynamicOffset;
 
 use super::{EmbeddedShaders, convert, error::PipelineError};
 
@@ -58,12 +59,12 @@ pub struct ComputePipelineDesc<'a> {
 pub struct PipelineLayoutInfo {
     pub layout: wgpu::PipelineLayout,
     /// Indexed by descriptor set, `None` for sets the shaders don't use.
-    pub bind_group_layouts: Vec<Option<wgpu::BindGroupLayout>>,
+    pub bind_group_layouts: Box<[Option<wgpu::BindGroupLayout>]>,
     /// Bytes of immediate data (push constants) the pipeline takes.
     pub immediate_size: u32,
     slots: HashMap<String, Slot>,
     /// Slot, shader name and `PipelineGlobalResource` name of each binding.
-    resources: Vec<(Slot, String, Option<String>)>,
+    resources: Box<[(Slot, String, Option<String>)]>,
 }
 
 impl PipelineLayoutInfo {
@@ -116,12 +117,13 @@ impl PipelineLayoutInfo {
                 })
             })
             .collect();
+
         Ok(PipelineBindGroups(groups))
     }
 }
 
 /// The bind groups of a pipeline, indexed by set.
-pub struct PipelineBindGroups(Vec<Option<wgpu::BindGroup>>);
+pub struct PipelineBindGroups(Box<[Option<wgpu::BindGroup>]>);
 
 impl PipelineBindGroups {
     /// Every set that the pipeline uses, to pass to `set_bind_group`.
@@ -133,11 +135,38 @@ impl PipelineBindGroups {
     }
 }
 
+/// An extension trait for binding pipeline resources on a WGPU render / compute pass.
+pub trait BindablePass {
+    /// Binds all the bind groups of a pipeline to the pass.
+    /// The pipeline must be set first.
+    fn apply_bind_groups(&mut self, bind_groups: &PipelineBindGroups, offsets: &[DynamicOffset]);
+}
+
+macro_rules! impl_bindable_pass {
+    ($($pass:ty),*) => {$(
+        impl BindablePass for $pass {
+            fn apply_bind_groups(
+                &mut self,
+                bind_groups: &PipelineBindGroups,
+                offsets: &[DynamicOffset],
+            ) {
+                for (set, group) in bind_groups.sets() {
+                    self.set_bind_group(set, group, offsets);
+                }
+            }
+        }
+    )*};
+}
+
+impl_bindable_pass!(wgpu::RenderPass<'_>, wgpu::ComputePass<'_>);
+
+/// A wrapper around a wgpu render pipeline and its layout information.
 pub struct RenderPipeline {
     pub pipeline: wgpu::RenderPipeline,
     pub layout: PipelineLayoutInfo,
 }
 
+/// A wrapper around a wgpu compute pipeline, its layout information and workgroup size.
 pub struct ComputePipeline {
     pub pipeline: wgpu::ComputePipeline,
     pub layout: PipelineLayoutInfo,
@@ -260,32 +289,27 @@ impl PipelineManager {
         desc: &RenderPipelineDesc,
     ) -> Result<RenderPipelineId, PipelineError> {
         let vertex_module = self.load_module(device, desc.vertex.module)?;
-        let fragment_module = desc
+        // the module and entry point of the fragment stage, if there is one
+        let fragment = desc
             .fragment
-            .map(|fragment| self.load_module(device, fragment.module))
+            .map(|fragment| {
+                let module = self.load_module(device, fragment.module)?;
+                Ok::<_, PipelineError>((module, fragment.entry_point))
+            })
             .transpose()?;
 
-        let vertex_entry = entry_point(
-            &vertex_module,
-            desc.vertex.entry_point,
-            ShaderStage::Vertex,
-            "vertex",
-        )?;
+        let vertex_entry =
+            entry_point(&vertex_module, desc.vertex.entry_point, ShaderStage::Vertex)?;
         let mut stages = vec![StageUse {
             module: &vertex_module,
             entry: desc.vertex.entry_point,
             stage: ShaderStage::Vertex,
         }];
-        if let (Some(module), Some(fragment)) = (&fragment_module, desc.fragment) {
-            entry_point(
-                module,
-                fragment.entry_point,
-                ShaderStage::Fragment,
-                "fragment",
-            )?;
+        if let Some((module, entry)) = &fragment {
+            entry_point(module, entry, ShaderStage::Fragment)?;
             stages.push(StageUse {
                 module,
-                entry: fragment.entry_point,
+                entry,
                 stage: ShaderStage::Fragment,
             });
         }
@@ -316,15 +340,14 @@ impl PipelineManager {
             primitive: desc.primitive,
             depth_stencil: desc.depth_stencil.clone(),
             multisample: desc.multisample,
-            fragment: match (&fragment_module, desc.fragment) {
-                (Some(module), Some(fragment)) => Some(wgpu::FragmentState {
+            fragment: fragment
+                .as_ref()
+                .map(|(module, entry)| wgpu::FragmentState {
                     module: &module.module,
-                    entry_point: Some(fragment.entry_point),
+                    entry_point: Some(entry),
                     compilation_options: Default::default(),
                     targets: desc.color_targets,
                 }),
-                _ => None,
-            },
             multiview_mask: None,
             cache: None,
         });
@@ -339,12 +362,7 @@ impl PipelineManager {
         desc: &ComputePipelineDesc,
     ) -> Result<ComputePipelineId, PipelineError> {
         let module = self.load_module(device, desc.shader.module)?;
-        let entry = entry_point(
-            &module,
-            desc.shader.entry_point,
-            ShaderStage::Compute,
-            "compute",
-        )?;
+        let entry = entry_point(&module, desc.shader.entry_point, ShaderStage::Compute)?;
         let workgroup_size = entry.workgroup_size;
 
         let stages = [StageUse {
@@ -371,11 +389,11 @@ impl PipelineManager {
         Ok(ComputePipelineId(self.compute.len() - 1))
     }
 
-    pub fn render_pipeline(&self, id: RenderPipelineId) -> &RenderPipeline {
+    pub fn get_render_pipeline(&self, id: RenderPipelineId) -> &RenderPipeline {
         &self.render[id.0]
     }
 
-    pub fn compute_pipeline(&self, id: ComputePipelineId) -> &ComputePipeline {
+    pub fn get_compute_pipeline(&self, id: ComputePipelineId) -> &ComputePipeline {
         &self.compute[id.0]
     }
 }
@@ -384,7 +402,6 @@ fn entry_point<'m>(
     module: &'m ShaderModule,
     entry: &str,
     stage: ShaderStage,
-    stage_name: &'static str,
 ) -> Result<&'m EntryPoint, PipelineError> {
     let reflected = module.reflection.entry_points.get(entry).ok_or_else(|| {
         PipelineError::UnknownEntryPoint {
@@ -396,7 +413,7 @@ fn entry_point<'m>(
         return Err(PipelineError::WrongStage {
             module: module.name.clone(),
             entry: entry.to_owned(),
-            expected: stage_name,
+            expected: convert::shader_stage_name(stage),
         });
     }
     Ok(reflected)
@@ -560,7 +577,7 @@ fn build_layout(
         });
     }
 
-    let bind_group_layouts: Vec<Option<wgpu::BindGroupLayout>> = entries_by_set
+    let bind_group_layouts: Box<[Option<wgpu::BindGroupLayout>]> = entries_by_set
         .iter()
         .enumerate()
         .map(|(set, entries)| {
@@ -586,7 +603,7 @@ fn build_layout(
         bind_group_layouts,
         immediate_size,
         slots,
-        resources,
+        resources: resources.into_boxed_slice(),
     })
 }
 
@@ -677,6 +694,18 @@ mod tests {
         }
     }
 
+    /// The `csMain` pipeline of a module, labeled after it.
+    fn compute_desc(module: &str) -> ComputePipelineDesc<'_> {
+        ComputePipelineDesc {
+            label: module,
+            shader: ShaderRef {
+                module,
+                entry_point: "csMain",
+            },
+            binding_overrides: &[],
+        }
+    }
+
     const VERTEX: ShaderRef = ShaderRef {
         module: "triangle",
         entry_point: "vsMain",
@@ -689,7 +718,6 @@ mod tests {
     #[test]
     fn render_pipeline_takes_immediates_and_vertex_layout_from_reflection() {
         let Some(device) = device() else {
-            eprintln!("no Vulkan adapter, skipping");
             return;
         };
         let mut manager = manager();
@@ -697,7 +725,7 @@ mod tests {
             .create_render_pipeline(&device, &render_desc(VERTEX, Some(FRAGMENT)))
             .unwrap();
 
-        let pipeline = manager.render_pipeline(id);
+        let pipeline = manager.get_render_pipeline(id);
         assert_eq!(pipeline.layout.immediate_size, 4);
         assert!(pipeline.layout.bind_group_layouts.is_empty());
     }
@@ -705,7 +733,6 @@ mod tests {
     #[test]
     fn render_pipeline_without_a_vertex_buffer() {
         let Some(device) = device() else {
-            eprintln!("no Vulkan adapter, skipping");
             return;
         };
         let mut manager = manager();
@@ -722,7 +749,7 @@ mod tests {
             .create_render_pipeline(&device, &render_desc(vertex, Some(fragment)))
             .unwrap();
 
-        let pipeline = manager.render_pipeline(id);
+        let pipeline = manager.get_render_pipeline(id);
         assert_eq!(pipeline.layout.immediate_size, 4);
         assert!(pipeline.layout.bind_group_layouts.is_empty());
     }
@@ -730,24 +757,13 @@ mod tests {
     #[test]
     fn compute_pipeline_layout_matches_what_the_driver_accepts() {
         let Some(device) = device() else {
-            eprintln!("no Vulkan adapter, skipping");
             return;
         };
         let mut manager = manager();
         let id = manager
-            .create_compute_pipeline(
-                &device,
-                &ComputePipelineDesc {
-                    label: "fill",
-                    shader: ShaderRef {
-                        module: "fill",
-                        entry_point: "csMain",
-                    },
-                    binding_overrides: &[],
-                },
-            )
+            .create_compute_pipeline(&device, &compute_desc("fill"))
             .unwrap();
-        let pipeline = manager.compute_pipeline(id);
+        let pipeline = manager.get_compute_pipeline(id);
 
         assert_eq!(pipeline.workgroup_size, [8, 8, 1]);
         assert_eq!(pipeline.layout.binding("params.shadow"), Some((0, 1)));
@@ -834,24 +850,13 @@ mod tests {
     #[test]
     fn loose_globals_get_a_uniform_buffer_binding() {
         let Some(device) = device() else {
-            eprintln!("no Vulkan adapter, skipping");
             return;
         };
         let mut manager = manager();
         let id = manager
-            .create_compute_pipeline(
-                &device,
-                &ComputePipelineDesc {
-                    label: "globals",
-                    shader: ShaderRef {
-                        module: "globals",
-                        entry_point: "csMain",
-                    },
-                    binding_overrides: &[],
-                },
-            )
+            .create_compute_pipeline(&device, &compute_desc("globals"))
             .unwrap();
-        let layout = &manager.compute_pipeline(id).layout;
+        let layout = &manager.get_compute_pipeline(id).layout;
 
         assert_eq!(layout.binding(slang_shady::GLOBALS_NAME), Some((0, 0)));
         assert_eq!(layout.binding("res.b"), Some((0, 4)));
@@ -860,26 +865,15 @@ mod tests {
     #[test]
     fn bindings_without_a_name_cant_be_bound() {
         let Some(device) = device() else {
-            eprintln!("no Vulkan adapter, skipping");
             return;
         };
         let mut manager = manager();
         let id = manager
-            .create_compute_pipeline(
-                &device,
-                &ComputePipelineDesc {
-                    label: "globals",
-                    shader: ShaderRef {
-                        module: "globals",
-                        entry_point: "csMain",
-                    },
-                    binding_overrides: &[],
-                },
-            )
+            .create_compute_pipeline(&device, &compute_desc("globals"))
             .unwrap();
 
         assert!(matches!(
-            manager.compute_pipeline(id).layout.create_bind_groups(
+            manager.get_compute_pipeline(id).layout.create_bind_groups(
                 &device,
                 "globals",
                 &HashMap::new()
@@ -891,7 +885,6 @@ mod tests {
     #[test]
     fn mistakes_are_reported_instead_of_panicking() {
         let Some(device) = device() else {
-            eprintln!("no Vulkan adapter, skipping");
             return;
         };
         let mut manager = manager();

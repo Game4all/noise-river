@@ -56,11 +56,19 @@ pub fn binding_type(kind: BindingKind) -> Result<wgpu::BindingType, &'static str
     })
 }
 
-pub fn shader_stage(stage: ShaderStage) -> wgpu::ShaderStages {
+pub const fn shader_stage(stage: ShaderStage) -> wgpu::ShaderStages {
     match stage {
         ShaderStage::Vertex => wgpu::ShaderStages::VERTEX,
         ShaderStage::Fragment => wgpu::ShaderStages::FRAGMENT,
         ShaderStage::Compute => wgpu::ShaderStages::COMPUTE,
+    }
+}
+
+pub const fn shader_stage_name(stage: ShaderStage) -> &'static str {
+    match stage {
+        ShaderStage::Vertex => "vertex",
+        ShaderStage::Fragment => "fragment",
+        ShaderStage::Compute => "compute",
     }
 }
 

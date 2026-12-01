@@ -42,10 +42,7 @@ impl Harness {
     }
 
     fn with_format(format: wgpu::TextureFormat, size: [u32; 2], scale: f32) -> Option<Self> {
-        let Some((device, queue)) = test_device() else {
-            eprintln!("no Vulkan adapter, skipping");
-            return None;
-        };
+        let (device, queue) = test_device()?;
         let mut manager = PipelineManager::new(ShaderSource::Embedded);
         let field = FlowFieldSimulation::new(&device, &mut manager, format, size, scale)
             .unwrap_or_else(|err| panic!("the flow field failed to build: {err}"));
@@ -178,17 +175,17 @@ fn every_pass_builds_and_binds_what_its_shader_declares() {
         (harness.field.ids.lifetime, "lifetime"),
         (harness.field.ids.trails, "trails"),
     ] {
-        let pipeline = harness.manager.compute_pipeline(id);
+        let pipeline = harness.manager.get_compute_pipeline(id);
         assert_eq!(pipeline.workgroup_size, [256, 1, 1], "{name}");
     }
     let lifetime = &harness
         .manager
-        .compute_pipeline(harness.field.ids.lifetime)
+        .get_compute_pipeline(harness.field.ids.lifetime)
         .layout;
     assert_eq!(lifetime.immediate_size, 4, "the tick");
     let composite = &harness
         .manager
-        .render_pipeline(harness.field.ids.composite)
+        .get_render_pipeline(harness.field.ids.composite)
         .layout;
     assert_eq!(composite.immediate_size, 8, "the sRGB and smooth flags");
 }
@@ -372,7 +369,6 @@ const EXPECTED_NOISE: [([f32; 2], f32); 6] = [
 #[test]
 fn the_shader_noise_matches_the_pinned_values() {
     let Some((device, queue)) = test_device() else {
-        eprintln!("no Vulkan adapter, skipping");
         return;
     };
     let mut manager = PipelineManager::new(ShaderSource::Dir(perlin_probe_dir().into()));
@@ -389,7 +385,7 @@ fn the_shader_noise_matches_the_pinned_values() {
             },
         )
         .unwrap();
-    let pipeline = manager.compute_pipeline(id);
+    let pipeline = manager.get_compute_pipeline(id);
 
     let init = |label, contents: &[u8], usage| {
         device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -432,9 +428,7 @@ fn the_shader_noise_matches_the_pinned_values() {
     {
         let mut pass = encoder.begin_compute_pass(&Default::default());
         pass.set_pipeline(&pipeline.pipeline);
-        for (set, group) in bind_groups.sets() {
-            pass.set_bind_group(set, group, &[]);
-        }
+        pass.apply_bind_groups(&bind_groups, &[]);
         pass.dispatch_workgroups(EXPECTED_NOISE.len() as u32, 1, 1);
     }
     queue.submit([encoder.finish()]);

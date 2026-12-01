@@ -274,7 +274,6 @@ mod tests {
     #[test]
     fn frames_come_back_in_order_with_none_dropped() {
         let Some((device, queue)) = test_device() else {
-            eprintln!("no Vulkan adapter, skipping");
             return;
         };
         let texture = trail_texture(&device);
@@ -315,7 +314,6 @@ mod tests {
     #[test]
     fn nothing_is_taken_that_is_not_there_yet() {
         let Some((device, _queue)) = test_device() else {
-            eprintln!("no Vulkan adapter, skipping");
             return;
         };
         let mut ring = ring_of(&device, READBACK_SLOTS);
@@ -332,7 +330,6 @@ mod tests {
     #[test]
     fn pushing_into_a_full_ring_is_refused() {
         let Some((device, queue)) = test_device() else {
-            eprintln!("no Vulkan adapter, skipping");
             return;
         };
         let texture = trail_texture(&device);

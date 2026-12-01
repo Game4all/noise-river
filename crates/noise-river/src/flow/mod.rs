@@ -36,8 +36,8 @@ use wgpu::util::DeviceExt;
 use export::{ExportFrame, Exporter};
 
 use crate::gfx::{
-    ComputePipeline, ComputePipelineDesc, ComputePipelineId, PipelineBindGroups, PipelineError,
-    PipelineManager, RenderPipelineDesc, RenderPipelineId, ShaderRef,
+    BindablePass, ComputePipeline, ComputePipelineDesc, ComputePipelineId, PipelineBindGroups,
+    PipelineError, PipelineManager, RenderPipelineDesc, RenderPipelineId, ShaderRef,
 };
 
 pub use params::*;
@@ -202,17 +202,24 @@ impl Simulation {
             ("particles", particles.as_entire_binding()),
             ("history", history.as_entire_binding()),
         ]);
-        let bind = |pipeline: &ComputePipeline, label| {
-            pipeline
-                .layout
-                .create_bind_groups(device, label, &resources)
-        };
-        let physics = bind(manager.compute_pipeline(ids.physics), "flow physics")?;
-        let lifetime = bind(manager.compute_pipeline(ids.lifetime), "flow lifetime")?;
-        let spawn = bind(manager.compute_pipeline(ids.spawn), "flow spawn")?;
-        let trails = bind(manager.compute_pipeline(ids.trails), "flow trails")?;
+        let physics = manager
+            .get_compute_pipeline(ids.physics)
+            .layout
+            .create_bind_groups(device, "flow physics", &resources)?;
+        let lifetime = manager
+            .get_compute_pipeline(ids.lifetime)
+            .layout
+            .create_bind_groups(device, "flow lifetime", &resources)?;
+        let spawn = manager
+            .get_compute_pipeline(ids.spawn)
+            .layout
+            .create_bind_groups(device, "flow spawn", &resources)?;
+        let trails = manager
+            .get_compute_pipeline(ids.trails)
+            .layout
+            .create_bind_groups(device, "flow trails", &resources)?;
         let draw = manager
-            .render_pipeline(ids.draw)
+            .get_render_pipeline(ids.draw)
             .layout
             .create_bind_groups(device, "flow draw", &resources)?;
 
@@ -269,13 +276,10 @@ impl RenderTexture {
             ("trails", wgpu::BindingResource::TextureView(&view)),
             ("trailSampler", wgpu::BindingResource::Sampler(sampler)),
         ]);
-        let create_bind_grp = |id, label| {
-            manager
-                .render_pipeline(id)
-                .layout
-                .create_bind_groups(device, label, &resources)
-        };
-        let composite = create_bind_grp(ids.composite, "flow composite")?;
+        let composite = manager
+            .get_render_pipeline(ids.composite)
+            .layout
+            .create_bind_groups(device, "flow composite", &resources)?;
 
         Ok(Self {
             texture,
@@ -692,10 +696,10 @@ impl FlowFieldSimulation {
             return;
         }
 
-        let physics = manager.compute_pipeline(self.ids.physics);
-        let lifetime = manager.compute_pipeline(self.ids.lifetime);
-        let spawn = manager.compute_pipeline(self.ids.spawn);
-        let trails = manager.compute_pipeline(self.ids.trails);
+        let physics = manager.get_compute_pipeline(self.ids.physics);
+        let lifetime = manager.get_compute_pipeline(self.ids.lifetime);
+        let spawn = manager.get_compute_pipeline(self.ids.spawn);
+        let trails = manager.get_compute_pipeline(self.ids.trails);
         let groups =
             |pipeline: &ComputePipeline| self.sim.count.div_ceil(pipeline.workgroup_size[0]);
 
@@ -708,17 +712,13 @@ impl FlowFieldSimulation {
         if self.reset_pending {
             self.tick = self.tick.wrapping_add(1);
             pass.set_pipeline(&spawn.pipeline);
-            for (set, group) in self.sim.spawn.sets() {
-                pass.set_bind_group(set, group, &[]);
-            }
+            pass.apply_bind_groups(&self.sim.spawn, &[]);
             pass.set_immediates(0, &LifetimePush { tick: self.tick }.as_immediate_bytes());
             pass.dispatch_workgroups(groups(spawn), 1, 1);
 
             // records spawn points: every particle needs a trail to start from
             pass.set_pipeline(&trails.pipeline);
-            for (set, group) in self.sim.trails.sets() {
-                pass.set_bind_group(set, group, &[]);
-            }
+            pass.apply_bind_groups(&self.sim.trails, &[]);
             pass.dispatch_workgroups(groups(trails), 1, 1);
             self.reset_pending = false;
         }
@@ -735,23 +735,17 @@ impl FlowFieldSimulation {
             };
 
             pass.set_pipeline(&physics.pipeline);
-            for (set, group) in self.sim.physics.sets() {
-                pass.set_bind_group(set, group, &[]);
-            }
+            pass.apply_bind_groups(&self.sim.physics, &[]);
             pass.set_immediates(0, &PhysicsPush { field_z, period }.as_immediate_bytes());
             pass.dispatch_workgroups(groups(physics), 1, 1);
 
             pass.set_pipeline(&lifetime.pipeline);
-            for (set, group) in self.sim.lifetime.sets() {
-                pass.set_bind_group(set, group, &[]);
-            }
+            pass.apply_bind_groups(&self.sim.lifetime, &[]);
             pass.set_immediates(0, &LifetimePush { tick: self.tick }.as_immediate_bytes());
             pass.dispatch_workgroups(groups(lifetime), 1, 1);
 
             pass.set_pipeline(&trails.pipeline);
-            for (set, group) in self.sim.trails.sets() {
-                pass.set_bind_group(set, group, &[]);
-            }
+            pass.apply_bind_groups(&self.sim.trails, &[]);
             pass.dispatch_workgroups(groups(trails), 1, 1);
         }
     }
@@ -779,10 +773,8 @@ impl FlowFieldSimulation {
             ..Default::default()
         });
 
-        pass.set_pipeline(&manager.render_pipeline(self.ids.draw).pipeline);
-        for (set, group) in self.sim.draw.sets() {
-            pass.set_bind_group(set, group, &[]);
-        }
+        pass.set_pipeline(&manager.get_render_pipeline(self.ids.draw).pipeline);
+        pass.apply_bind_groups(&self.sim.draw, &[]);
         // two vertices per point, plus one past each end for the caps (flow_draw.slang)
         pass.draw(0..2 * (trail_window + 2), 0..self.sim.count);
     }
@@ -807,10 +799,8 @@ impl FlowFieldSimulation {
             ..Default::default()
         });
 
-        pass.set_pipeline(&manager.render_pipeline(self.ids.composite).pipeline);
-        for (set, group) in self.target.front_texture().composite.sets() {
-            pass.set_bind_group(set, group, &[]);
-        }
+        pass.set_pipeline(&manager.get_render_pipeline(self.ids.composite).pipeline);
+        pass.apply_bind_groups(&self.target.front_texture().composite, &[]);
 
         // sRGB surfaces encode on write, so the composite decodes first
         let push = CompositePush {

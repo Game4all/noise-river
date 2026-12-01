@@ -27,6 +27,7 @@ pub struct GfxContext {
     pub adapter: wgpu::Adapter,
     pub device: wgpu::Device,
     pub queue: wgpu::Queue,
+
     pub surface_config: wgpu::SurfaceConfiguration,
     pub surface: wgpu::Surface<'static>,
     /// Precompiled slang shaders and the pipelines built from them.
@@ -149,8 +150,8 @@ impl GfxContext {
     }
 }
 
-/// A headless device like the one `GfxContext` makes, `None` when there is no Vulkan to run on.
-/// For tests.
+/// A headless device like the one `GfxContext` makes, `None` when there is no Vulkan to run on,
+/// which it reports so that the test can just return. For tests.
 #[cfg(test)]
 pub(crate) fn test_device() -> Option<(wgpu::Device, wgpu::Queue)> {
     let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
@@ -158,20 +159,26 @@ pub(crate) fn test_device() -> Option<(wgpu::Device, wgpu::Queue)> {
         flags: wgpu::InstanceFlags::debugging(),
         ..wgpu::InstanceDescriptor::new_without_display_handle()
     });
-    let adapter =
-        pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
-            .ok()?;
-    let adapter_limits = adapter.limits();
-    pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-        required_features: wgpu::Features::PASSTHROUGH_SHADERS | wgpu::Features::IMMEDIATES,
-        required_limits: wgpu::Limits {
-            max_immediate_size: 128,
-            max_storage_buffer_binding_size: adapter_limits.max_storage_buffer_binding_size,
-            max_buffer_size: adapter_limits.max_buffer_size,
-            max_texture_dimension_2d: adapter_limits.max_texture_dimension_2d,
+    let request_device = || {
+        let adapter =
+            pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
+                .ok()?;
+        let adapter_limits = adapter.limits();
+        pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            required_features: wgpu::Features::PASSTHROUGH_SHADERS | wgpu::Features::IMMEDIATES,
+            required_limits: wgpu::Limits {
+                max_immediate_size: 128,
+                max_storage_buffer_binding_size: adapter_limits.max_storage_buffer_binding_size,
+                max_buffer_size: adapter_limits.max_buffer_size,
+                max_texture_dimension_2d: adapter_limits.max_texture_dimension_2d,
+                ..Default::default()
+            },
             ..Default::default()
-        },
-        ..Default::default()
-    }))
-    .ok()
+        }))
+        .ok()
+    };
+    request_device().or_else(|| {
+        eprintln!("no Vulkan adapter, skipping");
+        None
+    })
 }
