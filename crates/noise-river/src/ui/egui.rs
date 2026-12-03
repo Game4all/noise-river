@@ -2,7 +2,7 @@ use egui_material_icons::initialize as initialize_material_icons;
 use egui_wgpu::{Renderer, RendererOptions, ScreenDescriptor};
 use winit::window::Window;
 
-use super::GfxContext;
+use crate::gfx::GfxContext;
 
 /// egui context together with its winit integration state and wgpu renderer.
 pub struct EguiContext {
@@ -15,7 +15,7 @@ impl EguiContext {
     pub fn new(window: &Window, gfx: &GfxContext) -> Self {
         let ctx = egui::Context::default();
         initialize_material_icons(&ctx);
-        super::gui_theme::apply_theme(&ctx);
+        super::theme::apply_theme(&ctx);
 
         let state = egui_winit::State::new(
             ctx.clone(),

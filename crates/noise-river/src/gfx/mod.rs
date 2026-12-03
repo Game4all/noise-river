@@ -1,10 +1,7 @@
 use std::sync::Arc;
 
-mod egui;
-mod gui_theme;
 mod pipeline;
 
-pub use self::egui::EguiContext;
 pub use pipeline::*;
 
 use wgpu::InstanceFlags;

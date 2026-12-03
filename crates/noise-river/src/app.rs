@@ -9,7 +9,8 @@ use winit::{
 
 use crate::{
     flow::{FlowFieldSimulation, FlowFieldSimulationUIState},
-    gfx::{EguiContext, GfxContext},
+    gfx::GfxContext,
+    ui::EguiContext,
 };
 
 /// Application state.
