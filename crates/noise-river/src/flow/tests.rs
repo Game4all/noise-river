@@ -30,7 +30,6 @@ fn debug_png(name: &str, size: [u32; 2], rgba: &[u8]) {
 struct Harness {
     device: wgpu::Device,
     queue: wgpu::Queue,
-    manager: PipelineManager,
     field: FlowFieldSimulation,
     surface: wgpu::Texture,
     view: wgpu::TextureView,
@@ -65,7 +64,6 @@ impl Harness {
         Some(Self {
             device,
             queue,
-            manager,
             field,
             surface,
             view,
@@ -75,14 +73,9 @@ impl Harness {
     /// Runs `frames` frames, one tick each.
     fn step(&mut self, frames: u32) {
         for _ in 0..frames {
-            self.field.sync(&self.device, &self.queue, &self.manager);
-            self.field.frame(
-                &self.device,
-                &self.queue,
-                &self.manager,
-                1.0 / 60.0,
-                &self.view,
-            );
+            self.field.sync(&self.device, &self.queue);
+            self.field
+                .frame(&self.device, &self.queue, 1.0 / 60.0, &self.view);
         }
     }
 
@@ -170,24 +163,19 @@ fn every_pass_builds_and_binds_what_its_shader_declares() {
     assert_eq!(harness.field.sim.particles.size(), 500 * 64);
     assert_eq!(harness.field.sim.history.size(), 500 * 900 * 4);
 
-    for (id, name) in [
-        (harness.field.ids.physics, "physics"),
-        (harness.field.ids.lifetime, "lifetime"),
-        (harness.field.ids.trails, "trails"),
+    let pipelines = &harness.field.pipelines;
+    for (pipeline, name) in [
+        (&pipelines.physics, "physics"),
+        (&pipelines.lifetime, "lifetime"),
+        (&pipelines.trails, "trails"),
     ] {
-        let pipeline = harness.manager.get_compute_pipeline(id);
         assert_eq!(pipeline.workgroup_size, [256, 1, 1], "{name}");
     }
-    let lifetime = &harness
-        .manager
-        .get_compute_pipeline(harness.field.ids.lifetime)
-        .layout;
-    assert_eq!(lifetime.immediate_size, 4, "the tick");
-    let composite = &harness
-        .manager
-        .get_render_pipeline(harness.field.ids.composite)
-        .layout;
-    assert_eq!(composite.immediate_size, 8, "the sRGB and smooth flags");
+    assert_eq!(pipelines.lifetime.layout.immediate_size, 4, "the tick");
+    assert_eq!(
+        pipelines.composite.layout.immediate_size, 8,
+        "the sRGB and smooth flags"
+    );
 }
 
 #[test]
@@ -372,20 +360,15 @@ fn the_shader_noise_matches_the_pinned_values() {
         return;
     };
     let mut manager = PipelineManager::new(ShaderSource::Dir(perlin_probe_dir().into()));
-    let id = manager
+    let pipeline = manager
         .create_compute_pipeline(
             &device,
-            &ComputePipelineDesc {
-                label: "perlin probe",
-                shader: ShaderRef {
-                    module: "perlin_probe",
-                    entry_point: "csProbe",
-                },
-                binding_overrides: &[],
-            },
+            &ComputePipelineDesc::builder()
+                .label("perlin probe")
+                .shader(ShaderRef::new("perlin_probe", "csProbe"))
+                .build(),
         )
         .unwrap();
-    let pipeline = manager.get_compute_pipeline(id);
 
     let init = |label, contents: &[u8], usage| {
         device.create_buffer_init(&wgpu::util::BufferInitDescriptor {

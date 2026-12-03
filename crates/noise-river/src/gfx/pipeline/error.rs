@@ -22,12 +22,9 @@ pub enum PipelineError {
         entry: String,
         expected: &'static str,
     },
-    /// The binary doesn't say enough about this binding. The caller must override it.
-    #[error("can't infer the binding type of `{name}` ({reason}), provide a binding override")]
-    MissingOverride { name: String, reason: String },
-    /// An override for no reflected binding, likely a typo.
-    #[error("binding override `{name}` doesn't match any shader binding")]
-    UnknownOverride { name: String },
+    /// The binary doesn't say enough about this binding to give it a wgpu binding type.
+    #[error("can't infer the binding type of `{name}` ({reason})")]
+    UnsupportedBinding { name: String, reason: String },
     /// A binding without `[PipelineGlobalResource]`, so there is nothing to look its resource up by.
     #[error("binding `{name}` has no PipelineGlobalResource attribute")]
     UnnamedBinding { name: String },

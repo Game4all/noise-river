@@ -1,14 +1,10 @@
 use std::sync::Arc;
 
-mod convert;
 mod egui;
-mod error;
 mod gui_theme;
 mod pipeline;
 
 pub use self::egui::EguiContext;
-#[allow(unused_imports)]
-pub use error::PipelineError;
 pub use pipeline::*;
 
 use wgpu::InstanceFlags;

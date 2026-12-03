@@ -36,8 +36,8 @@ use wgpu::util::DeviceExt;
 use export::{ExportFrame, Exporter};
 
 use crate::gfx::{
-    BindablePass, ComputePipeline, ComputePipelineDesc, ComputePipelineId, PipelineBindGroups,
-    PipelineError, PipelineManager, RenderPipelineDesc, RenderPipelineId, ShaderRef,
+    BindablePass, ComputePipeline, ComputePipelineDesc, PipelineBindGroups, PipelineError,
+    PipelineManager, RenderPipeline, RenderPipelineDesc, ShaderRef,
 };
 
 pub use params::*;
@@ -64,12 +64,12 @@ pub struct Stats {
 }
 
 struct Pipelines {
-    physics: ComputePipelineId,
-    lifetime: ComputePipelineId,
-    spawn: ComputePipelineId,
-    trails: ComputePipelineId,
-    draw: RenderPipelineId,
-    composite: RenderPipelineId,
+    physics: ComputePipeline,
+    lifetime: ComputePipeline,
+    spawn: ComputePipeline,
+    trails: ComputePipeline,
+    draw: RenderPipeline,
+    composite: RenderPipeline,
 }
 
 impl Pipelines {
@@ -81,14 +81,10 @@ impl Pipelines {
         let mut create_compute_pipeline = |label, module, entry_point| {
             manager.create_compute_pipeline(
                 device,
-                &ComputePipelineDesc {
-                    label,
-                    shader: ShaderRef {
-                        module,
-                        entry_point,
-                    },
-                    binding_overrides: &[],
-                },
+                &ComputePipelineDesc::builder()
+                    .label(label)
+                    .shader(ShaderRef::new(module, entry_point))
+                    .build(),
             )
         };
 
@@ -97,54 +93,33 @@ impl Pipelines {
         let spawn = create_compute_pipeline("flow spawn", "flow_lifetime", "csSpawn")?;
         let trails = create_compute_pipeline("flow trails", "flow_trails", "csTrails")?;
 
+        // the vertices are pulled from the trail history
         let draw = manager.create_render_pipeline(
             device,
-            &RenderPipelineDesc {
-                label: "flow draw",
-                vertex: ShaderRef {
-                    module: "flow_draw",
-                    entry_point: "vsStrand",
-                },
-                fragment: Some(ShaderRef {
-                    module: "flow_draw",
-                    entry_point: "fsStrand",
-                }),
-                // the vertices are pulled from the trail history
-                vertex_buffers: None,
-                color_targets: &[Some(wgpu::ColorTargetState {
+            &RenderPipelineDesc::builder()
+                .label("flow draw")
+                .vertex(ShaderRef::new("flow_draw", "vsStrand"))
+                .fragment(ShaderRef::new("flow_draw", "fsStrand"))
+                .color_targets(&[Some(wgpu::ColorTargetState {
                     format: TRAIL_FORMAT,
                     blend: Some(wgpu::BlendState::ALPHA_BLENDING),
                     write_mask: wgpu::ColorWrites::ALL,
-                })],
-                primitive: wgpu::PrimitiveState {
+                })])
+                .primitive(wgpu::PrimitiveState {
                     topology: wgpu::PrimitiveTopology::TriangleStrip,
                     ..Default::default()
-                },
-                depth_stencil: None,
-                multisample: Default::default(),
-                binding_overrides: &[],
-            },
+                })
+                .build(),
         )?;
 
         let composite = manager.create_render_pipeline(
             device,
-            &RenderPipelineDesc {
-                label: "flow composite",
-                vertex: ShaderRef {
-                    module: "flow_composite",
-                    entry_point: "vsFullscreen",
-                },
-                fragment: Some(ShaderRef {
-                    module: "flow_composite",
-                    entry_point: "fsComposite",
-                }),
-                vertex_buffers: None,
-                color_targets: &[Some(surface_format.into())],
-                primitive: Default::default(),
-                depth_stencil: None,
-                multisample: Default::default(),
-                binding_overrides: &[],
-            },
+            &RenderPipelineDesc::builder()
+                .label("flow composite")
+                .vertex(ShaderRef::new("flow_composite", "vsFullscreen"))
+                .fragment(ShaderRef::new("flow_composite", "fsComposite"))
+                .color_targets(&[Some(surface_format.into())])
+                .build(),
         )?;
 
         Ok(Self {
@@ -174,8 +149,7 @@ struct Simulation {
 impl Simulation {
     fn allocate(
         device: &wgpu::Device,
-        manager: &PipelineManager,
-        ids: &Pipelines,
+        pipelines: &Pipelines,
         params: &wgpu::Buffer,
         perm: &wgpu::Buffer,
         count: u32,
@@ -202,24 +176,27 @@ impl Simulation {
             ("particles", particles.as_entire_binding()),
             ("history", history.as_entire_binding()),
         ]);
-        let physics = manager
-            .get_compute_pipeline(ids.physics)
-            .layout
-            .create_bind_groups(device, "flow physics", &resources)?;
-        let lifetime = manager
-            .get_compute_pipeline(ids.lifetime)
-            .layout
-            .create_bind_groups(device, "flow lifetime", &resources)?;
-        let spawn = manager
-            .get_compute_pipeline(ids.spawn)
+        let physics =
+            pipelines
+                .physics
+                .layout
+                .create_bind_groups(device, "flow physics", &resources)?;
+        let lifetime =
+            pipelines
+                .lifetime
+                .layout
+                .create_bind_groups(device, "flow lifetime", &resources)?;
+        let spawn = pipelines
+            .spawn
             .layout
             .create_bind_groups(device, "flow spawn", &resources)?;
-        let trails = manager
-            .get_compute_pipeline(ids.trails)
-            .layout
-            .create_bind_groups(device, "flow trails", &resources)?;
-        let draw = manager
-            .get_render_pipeline(ids.draw)
+        let trails =
+            pipelines
+                .trails
+                .layout
+                .create_bind_groups(device, "flow trails", &resources)?;
+        let draw = pipelines
+            .draw
             .layout
             .create_bind_groups(device, "flow draw", &resources)?;
 
@@ -247,8 +224,7 @@ struct RenderTexture {
 impl RenderTexture {
     fn create(
         device: &wgpu::Device,
-        manager: &PipelineManager,
-        ids: &Pipelines,
+        pipelines: &Pipelines,
         label: &str,
         size: [u32; 2],
         sampler: &wgpu::Sampler,
@@ -276,10 +252,11 @@ impl RenderTexture {
             ("trails", wgpu::BindingResource::TextureView(&view)),
             ("trailSampler", wgpu::BindingResource::Sampler(sampler)),
         ]);
-        let composite = manager
-            .get_render_pipeline(ids.composite)
-            .layout
-            .create_bind_groups(device, "flow composite", &resources)?;
+        let composite =
+            pipelines
+                .composite
+                .layout
+                .create_bind_groups(device, "flow composite", &resources)?;
 
         Ok(Self {
             texture,
@@ -319,8 +296,7 @@ struct DoubleRenderTarget {
 impl DoubleRenderTarget {
     fn create(
         device: &wgpu::Device,
-        manager: &PipelineManager,
-        ids: &Pipelines,
+        pipelines: &Pipelines,
         size: [u32; 2],
         sim_size: [f32; 2],
         pixel_scale: f32,
@@ -333,7 +309,7 @@ impl DoubleRenderTarget {
             ..Default::default()
         });
         let create_render_text =
-            |label| RenderTexture::create(device, manager, ids, label, size, &sampler);
+            |label| RenderTexture::create(device, pipelines, label, size, &sampler);
 
         Ok(Self {
             size,
@@ -393,8 +369,7 @@ pub struct FlowFieldSimulation {
     /// Longest texture side the device takes. Caps the render scale.
     max_side: u32,
 
-    /// Pipeline IDs
-    ids: Pipelines,
+    pipelines: Pipelines,
 
     /// Buffer holding the flow parameters as a GPU uniform. Updated when `params` changes
     params_buffer: wgpu::Buffer,
@@ -431,7 +406,7 @@ impl FlowFieldSimulation {
         scale_factor: f32,
     ) -> Result<Self, PipelineError> {
         let params = FlowParams::default();
-        let ids = Pipelines::create(device, manager, surface_format)?;
+        let pipelines = Pipelines::create(device, manager, surface_format)?;
         let max_side = device.limits().max_texture_dimension_2d;
         let image = ImageSettings::from_window(size, scale_factor);
 
@@ -452,8 +427,7 @@ impl FlowFieldSimulation {
 
         let sim = Simulation::allocate(
             device,
-            manager,
-            &ids,
+            &pipelines,
             &params_buffer,
             &perm_buffer,
             count,
@@ -462,8 +436,7 @@ impl FlowFieldSimulation {
 
         let target = DoubleRenderTarget::create(
             device,
-            manager,
-            &ids,
+            &pipelines,
             image.target_size(max_side),
             image.sim_size(),
             image.pixel_scale(max_side),
@@ -477,7 +450,7 @@ impl FlowFieldSimulation {
             window_size: image.size,
             window_density: scale_factor,
             max_side,
-            ids,
+            pipelines,
             params_buffer,
             perm_buffer,
             sim,
@@ -537,14 +510,13 @@ impl FlowFieldSimulation {
     ///
     /// # Panics
     /// If the shaders and bind groups disagree. [`FlowFieldSimulation::new`] fails first.
-    pub fn sync(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, manager: &PipelineManager) {
+    pub fn sync(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
         let capacity = self.params.trail_capacity();
         let count = affordable_count(device, &self.params, capacity);
         if count != self.sim.count || capacity != self.sim.capacity {
             self.sim = Simulation::allocate(
                 device,
-                manager,
-                &self.ids,
+                &self.pipelines,
                 &self.params_buffer,
                 &self.perm_buffer,
                 count,
@@ -571,8 +543,7 @@ impl FlowFieldSimulation {
             {
                 self.target = DoubleRenderTarget::create(
                     device,
-                    manager,
-                    &self.ids,
+                    &self.pipelines,
                     size,
                     sim_size,
                     pixel_scale,
@@ -599,7 +570,6 @@ impl FlowFieldSimulation {
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
-        manager: &PipelineManager,
         dt: f32,
         surface: &wgpu::TextureView,
     ) {
@@ -635,13 +605,13 @@ impl FlowFieldSimulation {
             );
             queue.write_buffer(&self.params_buffer, 0, &gpu_params.as_uniform_bytes());
 
-            self.record_simulation(manager, &mut encoder, ticks);
-            self.record_draw(manager, &mut encoder, gpu_params.trail_window);
+            self.record_simulation(&mut encoder, ticks);
+            self.record_draw(&mut encoder, gpu_params.trail_window);
         }
 
         // only swaps if the back texture was drawn, otherwise the last image is shown again
         self.target.swap();
-        self.record_composite(manager, &mut encoder, surface);
+        self.record_composite(&mut encoder, surface);
         queue.submit([encoder.finish()]);
 
         let export_frame = ExportFrame {
@@ -686,20 +656,18 @@ impl FlowFieldSimulation {
         ticks
     }
 
-    fn record_simulation(
-        &mut self,
-        manager: &PipelineManager,
-        encoder: &mut wgpu::CommandEncoder,
-        ticks: u32,
-    ) {
+    fn record_simulation(&mut self, encoder: &mut wgpu::CommandEncoder, ticks: u32) {
         if !self.reset_pending && ticks == 0 {
             return;
         }
 
-        let physics = manager.get_compute_pipeline(self.ids.physics);
-        let lifetime = manager.get_compute_pipeline(self.ids.lifetime);
-        let spawn = manager.get_compute_pipeline(self.ids.spawn);
-        let trails = manager.get_compute_pipeline(self.ids.trails);
+        let Pipelines {
+            physics,
+            lifetime,
+            spawn,
+            trails,
+            ..
+        } = &self.pipelines;
         let groups =
             |pipeline: &ComputePipeline| self.sim.count.div_ceil(pipeline.workgroup_size[0]);
 
@@ -750,12 +718,7 @@ impl FlowFieldSimulation {
         }
     }
 
-    fn record_draw(
-        &mut self,
-        manager: &PipelineManager,
-        encoder: &mut wgpu::CommandEncoder,
-        trail_window: u32,
-    ) {
+    fn record_draw(&mut self, encoder: &mut wgpu::CommandEncoder, trail_window: u32) {
         let [r, g, b] = self.params.background.map(|c| f64::from(c) / 255.0);
         let back = self.target.back_texture_mut();
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -773,18 +736,13 @@ impl FlowFieldSimulation {
             ..Default::default()
         });
 
-        pass.set_pipeline(&manager.get_render_pipeline(self.ids.draw).pipeline);
+        pass.set_pipeline(&self.pipelines.draw.pipeline);
         pass.apply_bind_groups(&self.sim.draw, &[]);
         // two vertices per point, plus one past each end for the caps (flow_draw.slang)
         pass.draw(0..2 * (trail_window + 2), 0..self.sim.count);
     }
 
-    fn record_composite(
-        &self,
-        manager: &PipelineManager,
-        encoder: &mut wgpu::CommandEncoder,
-        surface: &wgpu::TextureView,
-    ) {
+    fn record_composite(&self, encoder: &mut wgpu::CommandEncoder, surface: &wgpu::TextureView) {
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("flow composite"),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -799,7 +757,7 @@ impl FlowFieldSimulation {
             ..Default::default()
         });
 
-        pass.set_pipeline(&manager.get_render_pipeline(self.ids.composite).pipeline);
+        pass.set_pipeline(&self.pipelines.composite.pipeline);
         pass.apply_bind_groups(&self.target.front_texture().composite, &[]);
 
         // sRGB surfaces encode on write, so the composite decodes first

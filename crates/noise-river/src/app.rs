@@ -52,8 +52,8 @@ impl ApplicationContext {
                 [frame.texture.width(), frame.texture.height()],
                 window.scale_factor() as f32,
             );
-            flow.sync(&gfx.device, &gfx.queue, &gfx.pipelines);
-            flow.frame(&gfx.device, &gfx.queue, &gfx.pipelines, dt, &view);
+            flow.sync(&gfx.device, &gfx.queue);
+            flow.frame(&gfx.device, &gfx.queue, dt, &view);
 
             // egui draws over the flow field instead of clearing it
             egui.render(gfx, window, &frame, None, |ui| flow_ui.update_ui(ui, flow));
