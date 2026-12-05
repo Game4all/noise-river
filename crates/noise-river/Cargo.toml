@@ -16,7 +16,7 @@ bytemuck = { workspace = true }
 bon = { workspace = true }
 half = { workspace = true }
 openh264 = { workspace = true }
-mp4 = { workspace = true }
+muxide = { workspace = true }
 encase = { workspace = true }
 png = { workspace = true }
 rfd = { workspace = true }
