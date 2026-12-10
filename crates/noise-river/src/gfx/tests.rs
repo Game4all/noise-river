@@ -1,6 +1,9 @@
-use std::collections::HashMap;
+use std::{
+    collections::HashMap,
+    path::{Path, PathBuf},
+};
 
-use slang_shady::{ShaderReflection, Slot, testdata};
+use slang_shady::{ShaderReflection, Slot};
 
 use super::{layout::ReflectedLayout, *};
 
@@ -8,8 +11,13 @@ fn device() -> Option<wgpu::Device> {
     crate::gfx::test_device().map(|(device, _queue)| device)
 }
 
+/// Gets the path to the directory containing the compiled test fixtures
+fn get_shader_fixtures_dir() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata")
+}
+
 fn manager() -> PipelineManager {
-    PipelineManager::new(ShaderSource::Dir(testdata::dir().into()))
+    PipelineManager::new(ShaderSource::Dir(get_shader_fixtures_dir()))
 }
 
 const COLOR_TARGETS: &[Option<wgpu::ColorTargetState>] = &[Some(wgpu::ColorTargetState {
@@ -39,7 +47,8 @@ fn compute_desc(module: &str) -> ComputePipelineDesc<'_> {
 }
 
 fn reflect(module: &str) -> ShaderReflection {
-    ShaderReflection::from_sources(&testdata::json(module), Some(&testdata::spirv(module))).unwrap()
+    let path = |extension| get_shader_fixtures_dir().join(format!("{module}.{extension}"));
+    ShaderReflection::load(path("json"), Some(&path("spv"))).unwrap()
 }
 
 /// The merged layout of a `csMain` entry point.

@@ -1599,6 +1599,7 @@ dependencies = [
  "serde",
  "serde_json",
  "slang-shady",
+ "slang-shady-build",
  "thiserror 2.0.21",
  "wgpu",
  "winit",
@@ -2599,10 +2600,19 @@ checksum = "0c790de23124f9ab44544d7ac05d60440adc586479ce501c1d6d7da3cd8c9cf5"
 [[package]]
 name = "slang-shady"
 version = "0.1.0"
+source = "git+https://github.com/Game4all/slang-shady#4d1f97b578cc336de40e5269be69ef1e848e64af"
 dependencies = [
  "serde",
  "serde_json",
  "spirv",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "slang-shady-build"
+version = "0.1.0"
+source = "git+https://github.com/Game4all/slang-shady#4d1f97b578cc336de40e5269be69ef1e848e64af"
+dependencies = [
  "thiserror 2.0.21",
 ]
 

@@ -66,7 +66,7 @@ impl PipelineManager {
             module: name.to_owned(),
             source,
         };
-        let words = slang_shady::spirv_words(&bytes).map_err(|e| invalid(e.into()))?;
+        let words = slang_shady::get_spirv_words(&bytes).map_err(|e| invalid(e.into()))?;
 
         let json_file = format!("{name}.json");
         let json = self.read_source(&json_file)?;
