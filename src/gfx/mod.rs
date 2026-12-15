@@ -13,7 +13,11 @@ mod tests;
 use std::{collections::HashMap, sync::Arc};
 
 use bon::Builder;
-use slang_shady::{EntryPoint, ShaderReflection, types::ShaderStage};
+use slang_shady::{
+    EntryPoint, ShaderReflection,
+    convert::{ToFormat, ToStageFlags},
+    types::ShaderStage,
+};
 use wgpu::InstanceFlags;
 use winit::window::Window;
 
@@ -343,7 +347,7 @@ fn resolve_shader_stage<'m>(
     Ok(Stage {
         reflection: &module.reflection,
         entry: reflected,
-        visibility: convert::shader_stage(stage),
+        visibility: stage.to_stage_flags(),
     })
 }
 
@@ -354,7 +358,7 @@ fn packed_vertex_attributes(entry: &EntryPoint) -> (Vec<wgpu::VertexAttribute>, 
         .vertex_inputs
         .iter()
         .map(|input| {
-            let format = convert::vertex_format(input.format);
+            let format = input.format.to_format();
             let attribute = wgpu::VertexAttribute {
                 format,
                 offset,

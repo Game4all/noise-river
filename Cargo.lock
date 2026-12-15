@@ -2599,19 +2599,20 @@ checksum = "0c790de23124f9ab44544d7ac05d60440adc586479ce501c1d6d7da3cd8c9cf5"
 
 [[package]]
 name = "slang-shady"
-version = "0.1.0"
-source = "git+https://github.com/Game4all/slang-shady#4d1f97b578cc336de40e5269be69ef1e848e64af"
+version = "0.2.1"
+source = "git+https://github.com/Game4all/slang-shady?tag=0.2.1#a56e210a0d42596a55a5ee4d08fede51bb71f46d"
 dependencies = [
  "serde",
  "serde_json",
  "spirv",
  "thiserror 2.0.21",
+ "wgpu-types",
 ]
 
 [[package]]
 name = "slang-shady-build"
-version = "0.1.0"
-source = "git+https://github.com/Game4all/slang-shady#4d1f97b578cc336de40e5269be69ef1e848e64af"
+version = "0.2.1"
+source = "git+https://github.com/Game4all/slang-shady?tag=0.2.1#a56e210a0d42596a55a5ee4d08fede51bb71f46d"
 dependencies = [
  "thiserror 2.0.21",
 ]

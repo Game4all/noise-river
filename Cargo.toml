@@ -24,8 +24,8 @@ openh264 = { version = "0.9", default-features = false, features = ["source"] }
 muxide = { version = "0.5", default-features = false }
 rust-embed = { version = "8.13", features = ["interpolate-folder-path", "debug-embed"] }
 bon = "3"
-slang-shady = { git = "https://github.com/Game4all/slang-shady" }
+slang-shady = { git = "https://github.com/Game4all/slang-shady", tag = "0.2.1", features = ["wgpu"] }
 
 [build-dependencies]
 build-rs = "0.3"
-slang-shady-build = { git = "https://github.com/Game4all/slang-shady" }
+slang-shady-build = { git = "https://github.com/Game4all/slang-shady", tag = "0.2.1" }

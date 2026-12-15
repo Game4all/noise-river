@@ -58,7 +58,7 @@ impl ReflectedLayout {
                 let ty = convert::binding_type(binding.kind).map_err(|reason| {
                     PipelineError::UnsupportedBinding {
                         name: binding.name.clone(),
-                        reason: reason.into(),
+                        reason,
                     }
                 })?;
                 let layout_binding = LayoutBinding {
@@ -107,7 +107,8 @@ impl ReflectedLayout {
             bindings,
             immediate_size: stages
                 .iter()
-                .map(|s| s.reflection.immediate_size)
+                .filter_map(|s| s.reflection.immediates.as_ref())
+                .map(|immediates| immediates.size)
                 .max()
                 .unwrap_or(0),
             stages: stages
