@@ -5,9 +5,12 @@ use std::{
     num::NonZeroU32,
 };
 
-use slang_shady::Slot;
+use slang_shady::{
+    Slot,
+    convert::{TryToBindingType, WgpuConversionError},
+};
 
-use super::{PipelineError, Stage, convert};
+use super::{PipelineError, Stage};
 
 /// What reflection made of a pipeline's resources.
 pub struct PipelineLayoutInfo {
@@ -55,12 +58,21 @@ impl ReflectedLayout {
         for stage in stages {
             for binding in &stage.reflection.bindings {
                 let used = stage.entry.uses(binding.slot()).unwrap_or(false);
-                let ty = convert::binding_type(binding.kind).map_err(|reason| {
-                    PipelineError::UnsupportedBinding {
+                let ty: wgpu::BindingType =
+                    binding.kind.try_to_binding_type().map_err(|error| {
+                        PipelineError::UnsupportedBinding {
                         name: binding.name.clone(),
-                        reason,
+                        reason: match error {
+                            // we always reflect with the SPIR-V, so the crate's own hint doesn't apply
+                            WgpuConversionError::UnknownStorageFormat => {
+                                "its image format is unknown or the compiler removed it from the \
+                                 binary, declare the format with [[vk::image_format(\"...\")]]"
+                                    .into()
+                            }
+                            other => other.to_string(),
+                        },
                     }
-                })?;
+                    })?;
                 let layout_binding = LayoutBinding {
                     name: binding.name.clone(),
                     resource: binding

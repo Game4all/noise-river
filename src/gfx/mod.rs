@@ -3,7 +3,6 @@
 //! build.rs's output, or read from a directory in tests.
 
 mod bind_groups;
-mod convert;
 mod error;
 mod layout;
 mod shader;
@@ -340,7 +339,11 @@ fn resolve_shader_stage<'m>(
         return Err(PipelineError::WrongStage {
             module: module.name.clone(),
             entry: entry.to_owned(),
-            expected: convert::shader_stage_name(stage),
+            expected: match stage {
+                ShaderStage::Vertex => "vertex",
+                ShaderStage::Fragment => "fragment",
+                ShaderStage::Compute => "compute",
+            },
         });
     }
 
