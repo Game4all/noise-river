@@ -16,23 +16,16 @@ impl PipelineLayoutInfo {
         resources: &HashMap<&str, wgpu::BindingResource>,
     ) -> Result<PipelineBindGroups, PipelineError> {
         let mut entries = vec![Vec::new(); self.bind_group_layouts.len()];
-        for binding in &self.resources {
-            let resource =
-                binding
-                    .resource
-                    .as_deref()
-                    .ok_or_else(|| PipelineError::UnnamedBinding {
-                        name: binding.name.clone(),
+        for ((set, binding), name) in &self.resources {
+            let found =
+                resources
+                    .get(name.as_str())
+                    .ok_or_else(|| PipelineError::MissingResource {
+                        name: name.clone(),
+                        pipeline: label.to_owned(),
                     })?;
-            let found = resources
-                .get(resource)
-                .ok_or_else(|| PipelineError::MissingResource {
-                    name: resource.to_owned(),
-                    pipeline: label.to_owned(),
-                })?;
-            let (set, index) = binding.slot;
-            entries[set as usize].push(wgpu::BindGroupEntry {
-                binding: index,
+            entries[*set as usize].push(wgpu::BindGroupEntry {
+                binding: *binding,
                 resource: found.clone(),
             });
         }

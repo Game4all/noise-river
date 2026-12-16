@@ -1,6 +1,6 @@
 use std::{io, path::PathBuf};
 
-use slang_shady::ReflectionError;
+use slang_shady::{ReflectionError, types::ShaderStage};
 use thiserror::Error;
 
 /// Shader loading and pipeline build failures.
@@ -16,11 +16,11 @@ pub enum PipelineError {
     },
     #[error("shader module `{module}` has no entry point `{entry}`")]
     UnknownEntryPoint { module: String, entry: String },
-    #[error("entry point `{entry}` of shader module `{module}` is not a {expected} shader")]
+    #[error("entry point `{entry}` of shader module `{module}` is not a {expected:?} shader")]
     WrongStage {
         module: String,
         entry: String,
-        expected: &'static str,
+        expected: ShaderStage,
     },
     /// The binary doesn't say enough about this binding to give it a wgpu binding type.
     #[error("can't infer the binding type of `{name}` ({reason})")]
@@ -37,6 +37,4 @@ pub enum PipelineError {
         first: String,
         second: String,
     },
-    #[error("{0}")]
-    Limit(String),
 }

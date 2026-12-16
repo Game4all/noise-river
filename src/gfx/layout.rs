@@ -6,7 +6,7 @@ use std::{
 };
 
 use slang_shady::{
-    Slot,
+    Binding, Slot,
     convert::{TryToBindingType, WgpuConversionError},
 };
 
@@ -20,16 +20,8 @@ pub struct PipelineLayoutInfo {
     /// Bytes of immediate data (push constants) the pipeline takes.
     #[allow(dead_code, reason = "only tests read it so far")]
     pub immediate_size: u32,
-    pub(super) resources: Box<[LayoutResource]>,
-}
-
-/// A binding of the layout, and the resource name it is looked up by.
-pub(super) struct LayoutResource {
-    pub slot: Slot,
-    /// The shader name, for errors.
-    pub name: String,
-    /// The `PipelineGlobalResource` name.
-    pub resource: Option<String>,
+    /// Each binding's slot, and the `PipelineGlobalResource` name its resource is looked up by.
+    pub(super) resources: Box<[(Slot, String)]>,
 }
 
 /// One binding of a pipeline's layout.
@@ -53,65 +45,46 @@ pub(super) struct ReflectedLayout {
 
 impl ReflectedLayout {
     pub fn merge(stages: &[Stage]) -> Result<Self, PipelineError> {
-        // every binding as each stage sees it
-        let mut seen = Vec::new();
+        let mut bindings: BTreeMap<Slot, LayoutBinding> = BTreeMap::new();
         for stage in stages {
-            for binding in &stage.reflection.bindings {
-                let used = stage.entry.uses(binding.slot()).unwrap_or(false);
-                let ty: wgpu::BindingType =
-                    binding.kind.try_to_binding_type().map_err(|error| {
-                        PipelineError::UnsupportedBinding {
-                        name: binding.name.clone(),
-                        reason: match error {
-                            // we always reflect with the SPIR-V, so the crate's own hint doesn't apply
-                            WgpuConversionError::UnknownStorageFormat => {
-                                "its image format is unknown or the compiler removed it from the \
-                                 binary, declare the format with [[vk::image_format(\"...\")]]"
-                                    .into()
-                            }
-                            other => other.to_string(),
-                        },
-                    }
-                    })?;
-                let layout_binding = LayoutBinding {
-                    name: binding.name.clone(),
-                    resource: binding
+            for reflected in &stage.reflection.bindings {
+                let used = stage.entry.uses(reflected.slot()).unwrap_or(false);
+                let binding = LayoutBinding {
+                    name: reflected.name.clone(),
+                    resource: reflected
                         .string_attribute("PipelineGlobalResource")
                         .map(str::to_owned),
-                    ty,
-                    count: binding.count,
+                    ty: binding_type(reflected)?,
+                    count: reflected.count,
                     visibility: if used {
                         stage.visibility
                     } else {
                         wgpu::ShaderStages::empty()
                     },
                 };
-                seen.push((binding.slot(), layout_binding));
-            }
-        }
 
-        // used bindings first: an unused global must not conflict with a used one
-        seen.sort_by_key(|(_, binding)| binding.visibility.is_empty());
-
-        let mut bindings: BTreeMap<Slot, LayoutBinding> = BTreeMap::new();
-        for (slot, binding) in seen {
-            match bindings.entry(slot) {
-                Entry::Vacant(entry) => {
-                    entry.insert(binding);
-                }
-                Entry::Occupied(mut entry) if !binding.visibility.is_empty() => {
-                    let existing = entry.get_mut();
-                    if existing.ty != binding.ty || existing.count != binding.count {
-                        return Err(PipelineError::BindingConflict {
-                            set: slot.0,
-                            binding: slot.1,
-                            first: format!("{:?}", existing.ty),
-                            second: format!("{:?}", binding.ty),
-                        });
+                match bindings.entry(reflected.slot()) {
+                    Entry::Vacant(entry) => {
+                        entry.insert(binding);
                     }
-                    existing.visibility |= binding.visibility;
+                    // an unused global must not conflict with a used one, in either order
+                    Entry::Occupied(_) if !used => {}
+                    Entry::Occupied(mut entry) if entry.get().visibility.is_empty() => {
+                        entry.insert(binding);
+                    }
+                    Entry::Occupied(mut entry) => {
+                        let existing = entry.get_mut();
+                        if existing.ty != binding.ty || existing.count != binding.count {
+                            return Err(PipelineError::BindingConflict {
+                                set: reflected.set,
+                                binding: reflected.binding,
+                                first: format!("{:?}", existing.ty),
+                                second: format!("{:?}", binding.ty),
+                            });
+                        }
+                        existing.visibility |= binding.visibility;
+                    }
                 }
-                Entry::Occupied(_) => {}
             }
         }
 
@@ -129,62 +102,28 @@ impl ReflectedLayout {
         })
     }
 
-    /// Fails if the layout needs more than the device has.
-    fn check_device(
-        &self,
-        device: &wgpu::Device,
-        label: &str,
-        set_count: u32,
-    ) -> Result<(), PipelineError> {
-        let features = device.features();
-        let limits = device.limits();
-        let immediate_size = self.immediate_size;
-
-        if immediate_size > 0 && !features.contains(wgpu::Features::IMMEDIATES) {
-            return Err(PipelineError::Limit(format!(
-                "`{label}` uses immediate data, but the device doesn't support it"
-            )));
-        }
-        if immediate_size > limits.max_immediate_size {
-            return Err(PipelineError::Limit(format!(
-                "`{label}` needs {immediate_size} bytes of immediate data, the device allows {}",
-                limits.max_immediate_size
-            )));
-        }
-
-        if set_count > limits.max_bind_groups {
-            return Err(PipelineError::Limit(format!(
-                "`{label}` uses {set_count} descriptor sets, the device allows {}",
-                limits.max_bind_groups
-            )));
-        }
-
-        for (&(set, binding), layout_binding) in &self.bindings {
-            if layout_binding.count.is_some() {
-                let required = binding_array_feature(&layout_binding.ty);
-                if !features.contains(required) {
-                    return Err(PipelineError::Limit(format!(
-                        "set {set} binding {binding} of `{label}` is a resource array, \
-                         which needs the {required:?} device feature"
-                    )));
-                }
-            }
-        }
-        Ok(())
-    }
-
     /// Creates the bind group layouts and the pipeline layout.
     pub fn create(
         self,
         device: &wgpu::Device,
         label: &str,
     ) -> Result<PipelineLayoutInfo, PipelineError> {
+        let resources = self
+            .bindings
+            .iter()
+            .map(|(&slot, binding)| match &binding.resource {
+                Some(resource) => Ok((slot, resource.clone())),
+                None => Err(PipelineError::UnnamedBinding {
+                    name: binding.name.clone(),
+                }),
+            })
+            .collect::<Result<_, _>>()?;
+
         // descriptor sets up to the highest one in use
         let set_count = self
             .bindings
             .last_key_value()
             .map_or(0, |(&(set, _), _)| set + 1);
-        self.check_device(device, label, set_count)?;
 
         let mut entries_by_set = vec![Vec::new(); set_count as usize];
         for (&(set, binding), layout_binding) in &self.bindings {
@@ -226,31 +165,25 @@ impl ReflectedLayout {
             layout,
             bind_group_layouts,
             immediate_size: self.immediate_size,
-            resources: self
-                .bindings
-                .into_iter()
-                .map(|(slot, binding)| LayoutResource {
-                    slot,
-                    name: binding.name,
-                    resource: binding.resource,
-                })
-                .collect(),
+            resources,
         })
     }
 }
 
-/// The device feature that a resource array of this type needs.
-fn binding_array_feature(ty: &wgpu::BindingType) -> wgpu::Features {
-    use wgpu::{BindingType, BufferBindingType, Features};
-    match ty {
-        BindingType::Buffer {
-            ty: BufferBindingType::Uniform,
-            ..
-        } => Features::BUFFER_BINDING_ARRAY,
-        BindingType::Buffer { .. } => {
-            Features::BUFFER_BINDING_ARRAY | Features::STORAGE_RESOURCE_BINDING_ARRAY
-        }
-        BindingType::StorageTexture { .. } => Features::STORAGE_RESOURCE_BINDING_ARRAY,
-        _ => Features::TEXTURE_BINDING_ARRAY,
-    }
+fn binding_type(binding: &Binding) -> Result<wgpu::BindingType, PipelineError> {
+    binding
+        .kind
+        .try_to_binding_type()
+        .map_err(|error| PipelineError::UnsupportedBinding {
+            name: binding.name.clone(),
+            reason: match error {
+                // we always reflect with the SPIR-V, so the crate's own hint doesn't apply
+                WgpuConversionError::UnknownStorageFormat => {
+                    "its image format is unknown or the compiler removed it from the binary, \
+                     declare the format with [[vk::image_format(\"...\")]]"
+                        .into()
+                }
+                other => other.to_string(),
+            },
+        })
 }

@@ -1,9 +1,6 @@
-use std::{
-    collections::HashMap,
-    path::{Path, PathBuf},
-};
+use std::path::{Path, PathBuf};
 
-use slang_shady::{ShaderReflection, Slot};
+use slang_shady::{Attribute, AttributeArg, ShaderReflection, Slot};
 
 use super::{layout::ReflectedLayout, *};
 
@@ -36,6 +33,21 @@ fn render_desc<'a>(
         .maybe_fragment(fragment)
         .color_targets(COLOR_TARGETS)
         .build()
+}
+
+/// A manager where `module` has every binding named after itself. The fixtures have no
+/// `PipelineGlobalResource` attributes, and a pipeline doesn't build without them.
+fn manager_with_named_bindings(device: &wgpu::Device, module: &str) -> PipelineManager {
+    let mut manager = manager();
+    manager.load_module(device, module).unwrap();
+    let loaded = Arc::get_mut(manager.modules.get_mut(module).unwrap()).unwrap();
+    for binding in &mut loaded.reflection.bindings {
+        binding.attributes.push(Attribute {
+            name: "PipelineGlobalResource".into(),
+            arguments: vec![AttributeArg::String(binding.name.clone())],
+        });
+    }
+    manager
 }
 
 /// The `csMain` pipeline of a module, labeled after it.
@@ -132,7 +144,7 @@ fn compute_pipeline_layout_matches_what_the_driver_accepts() {
     let Some(device) = device() else {
         return;
     };
-    let mut manager = manager();
+    let mut manager = manager_with_named_bindings(&device, "fill");
     let pipeline = manager
         .create_compute_pipeline(&device, &compute_desc("fill"))
         .unwrap();
@@ -218,19 +230,12 @@ fn compute_pipeline_layout_matches_what_the_driver_accepts() {
 }
 
 #[test]
-fn bindings_without_a_name_cant_be_bound() {
+fn bindings_without_a_name_fail_the_pipeline() {
     let Some(device) = device() else {
         return;
     };
-    let mut manager = manager();
-    let pipeline = manager
-        .create_compute_pipeline(&device, &compute_desc("globals"))
-        .unwrap();
-
     assert!(matches!(
-        pipeline
-            .layout
-            .create_bind_groups(&device, "globals", &HashMap::new()),
+        manager().create_compute_pipeline(&device, &compute_desc("globals")),
         Err(PipelineError::UnnamedBinding { .. })
     ));
 }

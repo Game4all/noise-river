@@ -34,11 +34,31 @@ use self::{layout::ReflectedLayout, shader::ShaderModule};
 #[folder = "$OUT_DIR/shaders"]
 pub struct EmbeddedShaders;
 
+/// Request a device and queue from the adapter, with the features and limits we need
+fn request_device(
+    adapter: &wgpu::Adapter,
+) -> Result<(wgpu::Device, wgpu::Queue), wgpu::RequestDeviceError> {
+    let limits = adapter.limits();
+    pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+        // require passthrough SPIR-V, and push constants aka immediates
+        required_features: wgpu::Features::PASSTHROUGH_SHADERS
+            | wgpu::Features::IMMEDIATES
+            | wgpu::Features::TEXTURE_BINDING_ARRAY
+            | wgpu::Features::BUFFER_BINDING_ARRAY
+            | wgpu::Features::STORAGE_RESOURCE_BINDING_ARRAY,
+        required_limits: wgpu::Limits {
+            max_immediate_size: limits.max_immediate_size.min(128),
+            max_storage_buffer_binding_size: limits.max_storage_buffer_binding_size,
+            max_buffer_size: limits.max_buffer_size,
+            max_texture_dimension_2d: limits.max_texture_dimension_2d,
+            ..wgpu::Limits::default()
+        },
+        ..Default::default()
+    }))
+}
+
 /// Holds the wgpu resources (Device, Queue, Surface) and manages the swapchain.
-#[allow(dead_code)]
 pub struct GfxContext {
-    pub instance: wgpu::Instance,
-    pub adapter: wgpu::Adapter,
     pub device: wgpu::Device,
     pub queue: wgpu::Queue,
 
@@ -73,28 +93,8 @@ impl GfxContext {
         }))
         .expect("Failed to find a GPU adapter");
 
-        // passthrough SPIR-V, and push constants are immediates
-        let required_features = wgpu::Features::PASSTHROUGH_SHADERS
-            | wgpu::Features::IMMEDIATES
-            | wgpu::Features::TEXTURE_BINDING_ARRAY
-            | wgpu::Features::BUFFER_BINDING_ARRAY
-            | wgpu::Features::STORAGE_RESOURCE_BINDING_ARRAY;
-
-        let adapter_limits = adapter.limits();
-        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-            required_features,
-            required_limits: wgpu::Limits {
-                max_immediate_size: adapter_limits.max_immediate_size.min(128),
-                // the 128 MiB default is too small for a big trail history
-                max_storage_buffer_binding_size: adapter_limits.max_storage_buffer_binding_size,
-                max_buffer_size: adapter_limits.max_buffer_size,
-                // the image can be bigger than the window, up to what the GPU makes
-                max_texture_dimension_2d: adapter_limits.max_texture_dimension_2d,
-                ..wgpu::Limits::default()
-            },
-            ..Default::default()
-        }))
-        .expect("Failed to create the GPU device and queue");
+        let (device, queue) =
+            request_device(&adapter).expect("Failed to create the GPU device and queue");
 
         let mut surface_config = surface
             .get_default_config(&adapter, size.width.max(1), size.height.max(1))
@@ -111,8 +111,6 @@ impl GfxContext {
         surface.configure(&device, &surface_config);
 
         Self {
-            instance,
-            adapter,
             device,
             queue,
             surface_config,
@@ -231,19 +229,19 @@ impl PipelineManager {
         desc: &RenderPipelineDesc,
     ) -> Result<RenderPipeline, PipelineError> {
         let vertex_module = self.load_module(device, desc.vertex.module)?;
-        let fragment_module = desc
+        let fragment = desc
             .fragment
-            .map(|fragment| self.load_module(device, fragment.module))
+            .map(|shader| Ok((shader, self.load_module(device, shader.module)?)))
             .transpose()?;
 
         let vertex =
             resolve_shader_stage(&vertex_module, desc.vertex.entry_point, ShaderStage::Vertex)?;
         let (attributes, stride) = packed_vertex_attributes(vertex.entry);
         let mut stages = vec![vertex];
-        if let (Some(module), Some(fragment)) = (&fragment_module, desc.fragment) {
+        if let Some((shader, module)) = &fragment {
             stages.push(resolve_shader_stage(
                 module,
-                fragment.entry_point,
+                shader.entry_point,
                 ShaderStage::Fragment,
             )?);
         }
@@ -273,12 +271,11 @@ impl PipelineManager {
             primitive: desc.primitive,
             depth_stencil: None,
             multisample: Default::default(),
-            fragment: fragment_module
+            fragment: fragment
                 .as_ref()
-                .zip(desc.fragment)
-                .map(|(module, fragment)| wgpu::FragmentState {
+                .map(|(shader, module)| wgpu::FragmentState {
                     module: &module.module,
-                    entry_point: Some(fragment.entry_point),
+                    entry_point: Some(shader.entry_point),
                     compilation_options: Default::default(),
                     targets: desc.color_targets,
                 }),
@@ -339,11 +336,7 @@ fn resolve_shader_stage<'m>(
         return Err(PipelineError::WrongStage {
             module: module.name.clone(),
             entry: entry.to_owned(),
-            expected: match stage {
-                ShaderStage::Vertex => "vertex",
-                ShaderStage::Fragment => "fragment",
-                ShaderStage::Compute => "compute",
-            },
+            expected: stage,
         });
     }
 
@@ -383,25 +376,13 @@ pub(crate) fn test_device() -> Option<(wgpu::Device, wgpu::Queue)> {
         flags: wgpu::InstanceFlags::debugging(),
         ..wgpu::InstanceDescriptor::new_without_display_handle()
     });
-    let request_device = || {
+    let device = || {
         let adapter =
             pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
                 .ok()?;
-        let adapter_limits = adapter.limits();
-        pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-            required_features: wgpu::Features::PASSTHROUGH_SHADERS | wgpu::Features::IMMEDIATES,
-            required_limits: wgpu::Limits {
-                max_immediate_size: 128,
-                max_storage_buffer_binding_size: adapter_limits.max_storage_buffer_binding_size,
-                max_buffer_size: adapter_limits.max_buffer_size,
-                max_texture_dimension_2d: adapter_limits.max_texture_dimension_2d,
-                ..Default::default()
-            },
-            ..Default::default()
-        }))
-        .ok()
+        request_device(&adapter).ok()
     };
-    request_device().or_else(|| {
+    device().or_else(|| {
         eprintln!("no Vulkan adapter, skipping");
         None
     })
