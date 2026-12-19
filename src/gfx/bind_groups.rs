@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 
+use smallvec::{SmallVec, smallvec};
 use wgpu::DynamicOffset;
 
 use super::{PipelineError, PipelineLayoutInfo};
@@ -15,7 +16,8 @@ impl PipelineLayoutInfo {
         label: &str,
         resources: &HashMap<&str, wgpu::BindingResource>,
     ) -> Result<PipelineBindGroups, PipelineError> {
-        let mut entries = vec![Vec::new(); self.bind_group_layouts.len()];
+        let mut entries: SmallVec<[Vec<_>; 4]> =
+            smallvec![Vec::new(); self.bind_group_layouts.len()];
         for ((set, binding), name) in &self.resources {
             let found =
                 resources
@@ -51,7 +53,7 @@ impl PipelineLayoutInfo {
 }
 
 /// The bind groups of a pipeline, indexed by set.
-pub struct PipelineBindGroups(Box<[Option<wgpu::BindGroup>]>);
+pub struct PipelineBindGroups(SmallVec<[Option<wgpu::BindGroup>; 4]>);
 
 impl PipelineBindGroups {
     /// Every set that the pipeline uses, to pass to `set_bind_group`.

@@ -1,8 +1,8 @@
 use std::path::{Path, PathBuf};
 
-use slang_shady::{Attribute, AttributeArg, ShaderReflection, Slot};
+use slang_shady::{Attribute, AttributeArg, Slot};
 
-use super::{layout::ReflectedLayout, *};
+use super::*;
 
 fn device() -> Option<wgpu::Device> {
     crate::gfx::test_device().map(|(device, _queue)| device)
@@ -58,39 +58,30 @@ fn compute_desc(module: &str) -> ComputePipelineDesc<'_> {
         .build()
 }
 
-fn reflect(module: &str) -> ShaderReflection {
-    let path = |extension| get_shader_fixtures_dir().join(format!("{module}.{extension}"));
-    ShaderReflection::load(path("json"), Some(&path("spv"))).unwrap()
-}
-
-/// The merged layout of a `csMain` entry point.
-fn merge_compute(reflection: &ShaderReflection) -> ReflectedLayout {
-    let stage = Stage {
-        reflection,
-        entry: &reflection.entry_points["csMain"],
-        visibility: wgpu::ShaderStages::COMPUTE,
-    };
-    ReflectedLayout::merge(&[stage]).unwrap()
-}
-
-/// The slot of a binding of a merged layout, by shader name.
-fn slot_of(layout: &ReflectedLayout, name: &str) -> Option<Slot> {
-    layout
-        .bindings
-        .iter()
-        .find(|(_, binding)| binding.name == name)
-        .map(|(&slot, _)| slot)
-}
-
 #[test]
-fn merged_layouts_put_bindings_where_reflection_says() {
-    let fill = merge_compute(&reflect("fill"));
-    assert_eq!(slot_of(&fill, "params.shadow"), Some((0, 1)));
-    assert_eq!(slot_of(&fill, "target"), Some((1, 1)));
+fn layouts_put_bindings_where_reflection_says() {
+    let Some(device) = device() else {
+        return;
+    };
+    let resources = |module: &str| {
+        manager_with_named_bindings(&device, module)
+            .create_compute_pipeline(&device, &compute_desc(module))
+            .unwrap()
+            .layout
+            .resources
+    };
+    // the bindings are named after themselves
+    let has = |resources: &[(Slot, String)], slot, name: &str| {
+        resources.contains(&(slot, name.to_owned()))
+    };
 
-    let globals = merge_compute(&reflect("globals"));
-    assert_eq!(slot_of(&globals, slang_shady::GLOBALS_NAME), Some((0, 0)));
-    assert_eq!(slot_of(&globals, "res.b"), Some((0, 4)));
+    let fill = resources("fill");
+    assert!(has(&fill, (0, 1), "params.shadow"));
+    assert!(has(&fill, (1, 1), "target"));
+
+    let globals = resources("globals");
+    assert!(has(&globals, (0, 0), slang_shady::GLOBALS_NAME));
+    assert!(has(&globals, (0, 4), "res.b"));
 }
 
 const VERTEX: ShaderRef = ShaderRef {

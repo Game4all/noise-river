@@ -26,7 +26,7 @@ pub use self::{
     layout::PipelineLayoutInfo,
     shader::ShaderSource,
 };
-use self::{layout::ReflectedLayout, shader::ShaderModule};
+use self::{layout::create_layout, shader::ShaderModule};
 
 /// App shaders embedded into the binary.
 /// All shaders + reflection data written to $OUT_DIR/shaders end up in here.
@@ -246,7 +246,7 @@ impl PipelineManager {
             )?);
         }
 
-        let layout = ReflectedLayout::merge(&stages)?.create(device, desc.label)?;
+        let layout = create_layout(device, desc.label, &stages)?;
 
         let buffer = wgpu::VertexBufferLayout {
             array_stride: stride,
@@ -294,7 +294,7 @@ impl PipelineManager {
         let module = self.load_module(device, desc.shader.module)?;
         let stage = resolve_shader_stage(&module, desc.shader.entry_point, ShaderStage::Compute)?;
         let workgroup_size = stage.entry.workgroup_size;
-        let layout = ReflectedLayout::merge(&[stage])?.create(device, desc.label)?;
+        let layout = create_layout(device, desc.label, &[stage])?;
 
         let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
             label: Some(desc.label),
